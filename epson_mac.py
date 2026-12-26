@@ -1,30 +1,42 @@
-"""epson-debug: macOS front end for epson_print_conf with extra L-series models.
+"""epson-debug: desktop/macOS front end for epson_print_conf with extra L-series models.
 
 Adds the models from extra_models.py (L1110, L1210, L3110, L3210, L3250,
 L3251, L3260, L5290 and the rest of the L-series) to the upstream library,
-auto-detects the printer on Wi-Fi or USB, and wraps the common jobs.
+auto-detects the printer on Wi-Fi or USB, and wraps diagnostics & maintenance:
 
-    epson-debug find                  look for printers (network + USB)
-    epson-debug models [FILTER]       list supported models
-    epson-debug status   [opts]       full read-only report (ink, waste, counters, serial)
-    epson-debug errors   [opts]       current error/warnings + last fatal error codes
-    epson-debug waste    [opts]       waste ink pad levels only
-    epson-debug reset-waste [opts]    reset waste ink counters (asks first, writes EEPROM)
-    epson-debug temp-reset  [opts]    temporary waste reset (no EEPROM key needed)
-    epson-debug gui                   open Epson Printer Doctor (simple window)
-    epson-debug advanced              open the full upstream epson_print_conf window
-    epson-debug raw ARGS...           pass ARGS straight to epson_print_conf.py
+    epson-debug find                         look for printers (network + USB)
+    epson-debug models [FILTER]              list supported models
+    epson-debug status   [opts]              full read-only report (ink, waste, counters, serial)
+    epson-debug errors   [opts]              current error/warnings + decoded fatal error log
+    epson-debug lookup   QUERY [--kind K]    offline search across 458+ Epson fatal error codes
+    epson-debug waste    [opts]              waste ink pad levels only
+    epson-debug clean    [LEVEL] [opts]      head cleaning (gentle|normal|medium|strong|all|black|color|--list)
+    epson-debug power-clean [GROUP] [opts]   power cleaning (all|black|color; asks YES first)
+    epson-debug ink-flush [opts]             initial ink charge / deep ink flush (asks YES first)
+    epson-debug nozzle-check [--alt] [opts]  print nozzle check pattern (Wi-Fi or USB)
+    epson-debug color-test [opts]            print CMYK color & VSD droplet test pattern
+    epson-debug eject    [opts]              feed / eject current sheet
+    epson-debug reset-waste [opts]           reset waste ink counters (asks YES first, writes EEPROM)
+    epson-debug temp-reset  [opts]           temporary waste reset (no EEPROM key needed)
+    epson-debug eeprom-dump START END [opts] hex dump EEPROM range (e.g. 0x0000 0x003F)
+    epson-debug eeprom-write ADDR VAL [opts] verified single-byte EEPROM write (asks YES first)
+    epson-debug test-key R1 R2 [opts]        test 2-byte hex read key against EEPROM 0x0000
+    epson-debug ctrl     CMD [HEX...] [opts] send raw 2-char EPSON-CTRL command (st, vi, di, ia, ot)
+    epson-debug gui                          open Epson Printer Doctor (full desktop app)
+    epson-debug advanced                     open the full upstream epson_print_conf window
+    epson-debug raw ARGS...                  pass ARGS straight to epson_print_conf.py
 
-opts: -m MODEL  -a IP_ADDRESS  --usb  -d (debug)  --dry-run
+opts: -m MODEL  -a IP_ADDRESS  --usb  --interface N  --print-proto auto|lpr|raw  -d (debug)  --dry-run
 Without -m / -a / --usb the printer is detected automatically.
 """
 import os
 import pickle
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import printer_maintenance as pm
 
 HERE = Path(__file__).resolve().parent
 PY = sys.executable
@@ -110,7 +122,6 @@ def usb_epson_devices():
     try:
         out = subprocess.run(["ioreg", "-p", "IOUSB", "-l", "-w0"],
                              capture_output=True, text=True, timeout=15).stdout
-        # each device is a "+-o Name@..." node followed by its properties
         for node in re.split(r"\+-o ", out):
             vid = re.search(r'"idVendor" = (\d+)', node)
             if vid and int(vid.group(1)) == EPSON_VID:
@@ -160,7 +171,10 @@ def usb_model():
 
 def cups_printers():
     """(name, uri) for every Epson queue CUPS knows about."""
-    out = subprocess.run(["lpstat", "-v"], capture_output=True, text=True).stdout
+    try:
+        out = subprocess.run(["lpstat", "-v"], capture_output=True, text=True).stdout
+    except OSError:
+        return []
     res = []
     for line in out.splitlines():
         m = re.match(r"device for (\S+): (\S+)", line)
@@ -250,6 +264,8 @@ def upstream(args):
 def parse_opts(argv):
     model = ip = None
     usb = False
+    interface = None
+    print_proto = "auto"
     rest = []
     it = iter(argv)
     for a in it:
@@ -259,16 +275,23 @@ def parse_opts(argv):
             ip = next(it, None)
         elif a == "--usb":
             usb = True
+        elif a == "--interface":
+            val = next(it, None)
+            interface = int(val) if val is not None else None
+        elif a == "--print-proto":
+            print_proto = next(it, "auto")
         else:
             rest.append(a)
     if model:
         model = canonical_model(model) or model.upper()
-    return model, ip, usb, rest
+    return model, ip, usb, interface, print_proto, rest
 
 
-def target_args(model, ip, usb):
+def target_args(model, ip, usb, interface=None):
     args = ["-m", model]
     args += ["--usb"] if usb else ["-a", ip]
+    if usb and interface is not None:
+        args += ["--interface", str(interface)]
     return args
 
 
@@ -279,15 +302,41 @@ def confirm(prompt):
         return False
 
 
+def _group_index_from_name(name: str):
+    return {"all": 0, "black": 1, "k": 1, "color": 2, "cmy": 2}.get(name.lower())
+
+
 def main():
     os.chdir(HERE)
     sys.path.insert(0, str(HERE))
-    ensure_pickle()
     argv = sys.argv[1:]
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__)
         return 0
     cmd, argv = argv[0], argv[1:]
+
+    # Offline command: works without pysnmp/pickle or a connected printer
+    if cmd == "lookup":
+        kind = None
+        terms = []
+        it = iter(argv)
+        for a in it:
+            if a in ("-k", "--kind"):
+                kind = next(it, None)
+            else:
+                terms.append(a)
+        query = " ".join(terms)
+        hits = pm.search_fatal_catalog(query, kind_filter=kind)
+        if not hits:
+            print("No matching Epson fatal error codes.")
+            return 1
+        for k, code, desc in hits[:100]:
+            print(f"[{k:<7}] {code:<8} {desc}")
+        if len(hits) > 100:
+            print(f"... ({len(hits) - 100} more; narrow your search query)")
+        return 0
+
+    ensure_pickle()
 
     if cmd == "find":
         usb = usb_epson_devices()
@@ -317,31 +366,225 @@ def main():
     if cmd == "raw":
         return upstream(argv)
 
-    model, ip, usb, rest = parse_opts(argv)
+    model, ip, usb, interface, print_proto, rest = parse_opts(argv)
+    dry_run = "--dry-run" in rest
+    pos = [a for a in rest if not a.startswith("-")]
+
+    if cmd == "clean" and "--list" in rest:
+        if not model:
+            model, ip, usb = autodetect(model, ip, usb)
+        ops = pm.model_cleanings(model)
+        print(f"Cleaning levels for {model}:")
+        for op in ops:
+            hx = " ".join(f"0x{b:02X}" for b in op.get("data", []))
+            print(f"  - {op['name']} ({op['type']}, {hx})")
+        print("Universal ESC/P-2 options: all, black, color")
+        return 0
+
     model, ip, usb = autodetect(model, ip, usb)
-    tgt = target_args(model, ip, usb)
+    tgt = target_args(model, ip, usb, interface)
     where = "USB" if usb else ip
     print(f"Printer: {model} via {where}\n", flush=True)
 
     if cmd == "status":
         return upstream(tgt + ["-i"] + rest)
+
     if cmd == "errors":
         from printer_core import open_printer, read_errors, format_errors
-        with open_printer(model, ip, usb) as p:
+        with open_printer(model, ip, usb, interface=interface) as p:
             print(format_errors(read_errors(p)))
         return 0
+
     if cmd == "waste":
         return upstream(tgt + ["-q", "waste_ink_levels"] + rest)
+
+    if cmd == "clean":
+        from printer_core import run_escp2_cleaning, run_model_maintenance_op
+        level = pos[0].lower() if pos else "normal"
+        grp = _group_index_from_name(level)
+        if grp is not None:
+            ok, msg = run_escp2_cleaning(
+                ip=ip, usb=usb, group_index=grp, power_clean=False,
+                label=f"Head Cleaning ({level})", dry_run=dry_run, print_pref=print_proto,
+            )
+            print(msg)
+            return 0 if ok else 1
+        ops = pm.model_cleanings(model)
+        matched = next((op for op in ops if level in op["name"].lower()), None)
+        if matched is None:
+            if ops and level == "normal":
+                matched = ops[0]
+            else:
+                ok, msg = run_escp2_cleaning(
+                    ip=ip, usb=usb, group_index=0, power_clean=False,
+                    label=f"Head Cleaning ({level})", dry_run=dry_run, print_pref=print_proto,
+                )
+                print(msg)
+                return 0 if ok else 1
+        ok, msg = run_model_maintenance_op(
+            model, ip, usb, matched, dry_run=dry_run, print_pref=print_proto, interface=interface,
+        )
+        print(msg)
+        return 0 if ok else 1
+
+    if cmd == "power-clean":
+        from printer_core import run_escp2_cleaning
+        grp_name = pos[0].lower() if pos else "all"
+        grp = _group_index_from_name(grp_name)
+        if grp is None:
+            print(f"Unknown power-clean group '{grp_name}'. Use: all, black, color.")
+            return 2
+        if not dry_run and not confirm(
+            f"Power Cleaning ({grp_name}) consumes heavy ink and fills the waste pad faster."
+        ):
+            print("Cancelled.")
+            return 1
+        ok, msg = run_escp2_cleaning(
+            ip=ip, usb=usb, group_index=grp, power_clean=True,
+            label=f"Power Cleaning ({grp_name})", dry_run=dry_run, print_pref=print_proto,
+        )
+        print(msg)
+        return 0 if ok else 1
+
+    if cmd == "ink-flush":
+        from printer_core import run_escp2_cleaning, run_model_maintenance_op
+        charges = pm.model_chargings(model)
+        if not dry_run and not confirm(
+            f"Ink Flush / Initial Ink Charge on {model} performs a heavy ink purge and "
+            "significantly increases the waste ink counter."
+        ):
+            print("Cancelled.")
+            return 1
+        if charges:
+            ok, msg = run_model_maintenance_op(
+                model, ip, usb, charges[0], dry_run=dry_run, print_pref=print_proto, interface=interface,
+            )
+        else:
+            ok, msg = run_escp2_cleaning(
+                ip=ip, usb=usb, group_index=0, power_clean=True,
+                label="Heavy Ink Flush", dry_run=dry_run, print_pref=print_proto,
+            )
+        print(msg)
+        return 0 if ok else 1
+
+    if cmd == "nozzle-check":
+        from printer_core import run_print_job
+        alt = "--alt" in rest
+        ok, msg = run_print_job(
+            ip=ip, usb=usb, data=pm.nozzle_check_bytes(alt=alt),
+            label="Nozzle Check (Alt)" if alt else "Nozzle Check",
+            dry_run=dry_run, print_pref=print_proto,
+        )
+        print(msg)
+        return 0 if ok else 1
+
+    if cmd == "color-test":
+        from printer_core import run_print_job
+        ok, msg = run_print_job(
+            ip=ip, usb=usb, data=pm.color_test_pattern_bytes(),
+            label="CMYK Color Test Pattern", dry_run=dry_run, print_pref=print_proto,
+        )
+        print(msg)
+        return 0 if ok else 1
+
+    if cmd == "eject":
+        from printer_core import run_print_job
+        ok, msg = run_print_job(
+            ip=ip, usb=usb, data=pm.form_feed_bytes(),
+            label="Paper Feed / Eject", dry_run=dry_run, print_pref=print_proto,
+        )
+        print(msg)
+        return 0 if ok else 1
+
+    if cmd == "eeprom-dump":
+        from printer_core import open_printer, dump_eeprom_range
+        if len(pos) < 2:
+            print("Usage: epson-debug eeprom-dump START END [opts]  (e.g. 0x0000 0x003F)")
+            return 2
+        start = pm.parse_hex_or_dec(pos[0])
+        end = pm.parse_hex_or_dec(pos[1])
+        if start is None or end is None or not (0 <= start <= end <= 0xFFFF):
+            print("Invalid EEPROM range (must be 0x0000..0xFFFF with START <= END).")
+            return 2
+        with open_printer(model, ip, usb, interface=interface) as p:
+            dump = dump_eeprom_range(p, start, end)
+        for addr in range(start, end + 1, 8):
+            row = [dump.get(a) for a in range(addr, min(addr + 8, end + 1))]
+            hx = " ".join(f"{v:02X}" if v is not None else "--" for v in row)
+            asc = "".join(chr(v) if v is not None and 32 <= v <= 126 else "." for v in row)
+            print(f"{addr:04X}: {hx:<23} | {asc}")
+        return 0
+
+    if cmd == "eeprom-write":
+        from printer_core import open_printer
+        if len(pos) < 2:
+            print("Usage: epson-debug eeprom-write ADDR VAL [opts]  (e.g. 0x0030 0x00)")
+            return 2
+        addr = pm.parse_hex_or_dec(pos[0])
+        val = pm.parse_hex_or_dec(pos[1])
+        if addr is None or val is None or not (0 <= addr <= 0xFFFF and 0 <= val <= 0xFF):
+            print("Address must be 0x0000..0xFFFF and value must be 0x00..0xFF.")
+            return 2
+        if not dry_run and not confirm(
+            f"Write EEPROM byte 0x{val:02X} to address 0x{addr:04X} on {model}?"
+        ):
+            print("Cancelled.")
+            return 1
+        with open_printer(model, ip, usb, interface=interface) as p:
+            if dry_run:
+                p.dry_run = True
+            ok = p.write_eeprom(addr, val, label="cli_eeprom_write")
+        print("Write OK (verified)." if ok else "Write failed or did not commit.")
+        return 0 if ok else 1
+
+    if cmd == "test-key":
+        from printer_core import open_printer, test_read_key
+        if len(pos) < 2:
+            print("Usage: epson-debug test-key R1 R2 [opts]  (e.g. 4A 36)")
+            return 2
+        b = pm.parse_hex_bytes(" ".join(pos[:2]))
+        if b is None or len(b) != 2:
+            print("Provide 2 hex bytes, e.g. 4A 36.")
+            return 2
+        with open_printer(model, ip, usb, interface=interface) as p:
+            v = test_read_key(p, b[0], b[1], 0x0000)
+        if v is not None:
+            print(f"Read key [{b[0]:02X} {b[1]:02X}] VALID! EEPROM[0x0000] = 0x{v:02X}")
+            return 0
+        print(f"Read key [{b[0]:02X} {b[1]:02X}] rejected or EEPROM locked.")
+        return 1
+
+    if cmd == "ctrl":
+        from printer_core import open_printer, send_raw_epson_ctrl
+        if not pos or len(pos[0]) != 2:
+            print("Usage: epson-debug ctrl CMD [HEX_PAYLOAD...] [opts]  (e.g. st 01, vi 00, di 01, ot 01 01)")
+            return 2
+        c2 = pos[0]
+        payload = pm.parse_hex_bytes(" ".join(pos[1:])) if len(pos) > 1 else b""
+        if payload is None:
+            print("Invalid hex payload.")
+            return 2
+        with open_printer(model, ip, usb, interface=interface) as p:
+            reply = send_raw_epson_ctrl(p, c2, payload)
+        if reply is None:
+            print("(no reply)")
+            return 1
+        print("HEX:  ", reply.hex(" ").upper())
+        asc = "".join(chr(x) if 32 <= x <= 126 or x in (10, 13) else "." for x in reply)
+        print("ASCII:", asc)
+        return 0
+
     if cmd == "reset-waste":
-        if "--dry-run" not in rest and not confirm(
+        if not dry_run and not confirm(
                 f"This writes the waste ink counters in the {model}'s EEPROM to 0."
                 " Only do this if the waste pad has been replaced or an external"
                 " waste tank is fitted, or ink can overflow."):
             print("Cancelled.")
             return 1
         return upstream(tgt + ["--reset_waste_ink"] + rest)
+
     if cmd == "temp-reset":
-        if "--dry-run" not in rest and not confirm(
+        if not dry_run and not confirm(
                 "This sends Epson's temporary waste-reset command (rw)."):
             print("Cancelled.")
             return 1

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Printer body -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,30h40v14h-40z" />
+    <path
+        android:fillColor="#E6F0FA"
+        android:pathData="M26,44h56c2.2,0 4,1.8 4,4v18c0,2.2 -1.8,4 -4,4h-8v-10h-40v10h-8c-2.2,0 -4,-1.8 -4,-4v-18c0,-2.2 1.8,-4 4,-4z" />
+    <!-- Paper output -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M36,60h36v18h-36z" />
+    <!-- Diagnostic medical cross on paper -->
+    <path
+        android:fillColor="#00A9E0"
+        android:pathData="M51,63h6v12h-6z" />
+    <path
+        android:fillColor="#00A9E0"
+        android:pathData="M48,66h12v6h-12z" />
+    <!-- CMYK status dots -->
+    <path android:fillColor="#00A9E0" android:pathData="M67,50m-2.2,0a2.2,2.2 0,1 1,4.4 0a2.2,2.2 0,1 1,-4.4 0" />
+    <path android:fillColor="#D6248A" android:pathData="M73,50m-2.2,0a2.2,2.2 0,1 1,4.4 0a2.2,2.2 0,1 1,-4.4 0" />
+    <path android:fillColor="#F5C400" android:pathData="M79,50m-2.2,0a2.2,2.2 0,1 1,4.4 0a2.2,2.2 0,1 1,-4.4 0" />
+</vector>
