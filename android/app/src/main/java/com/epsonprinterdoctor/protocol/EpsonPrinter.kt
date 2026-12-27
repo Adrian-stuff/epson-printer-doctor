@@ -540,13 +540,17 @@ class EpsonPrinter(
             }
             out[name] = formatted
         }
-        // Include ink replacement counters when defined
-        for ((color, subMap) in config.inkReplacementCounters) {
-            for ((slotLabel, reg) in subMap) {
-                val v = readEeprom(reg)
-                if (v != null) {
-                    out["Ink replacement ($color $slotLabel)"] = v.toString()
+        // Include ink replacement counters when defined (batched for SNMP speed)
+        if (config.inkReplacementCounters.isNotEmpty()) {
+            val entries = mutableListOf<Pair<String, Int>>()
+            for ((color, subMap) in config.inkReplacementCounters) {
+                for ((slotLabel, reg) in subMap) {
+                    entries.add("Ink replacement ($color $slotLabel)" to reg)
                 }
+            }
+            val vals = readEepromMany(entries.map { it.second }, "ink_replacement_counters")
+            entries.forEachIndexed { idx, (label, _) ->
+                vals.getOrNull(idx)?.let { out[label] = it.toString() }
             }
         }
         return out

@@ -258,15 +258,20 @@ def run_model_maintenance_op(
     data = bytes(op.get("data") or [])
 
     if op_type == "service" and data:
+        read_key = None
+        msg = f"Service command '{op_name}' failed."
         try:
             with open_printer(model, ip, usb, interface=interface) as p:
+                read_key = (p.parm or {}).get("read_key")
                 ok, msg = run_service_cleaning(p, op_name, data, dry_run=dry_run)
                 if ok:
                     return True, msg
-                read_key = (p.parm or {}).get("read_key")
         except Exception as exc:
-            read_key = None
             msg = str(exc)
+            try:
+                read_key = (make_printer(model, ip=None, usb=False).parm or {}).get("read_key")
+            except Exception:
+                read_key = None
 
         if dry_run:
             return True, f"Dry run: would send '{op_name}' via ESC/P-2 print stream."

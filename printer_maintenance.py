@@ -268,12 +268,12 @@ def send_over_usb_printer(data: bytes, timeout_ms: int = 10000) -> str:
     _, iface_num, intf, ep_out = candidates[0]
     detached = False
     try:
-        if dev.is_kernel_driver_active(iface_num):
-            try:
+        try:
+            if dev.is_kernel_driver_active(iface_num):
                 dev.detach_kernel_driver(iface_num)
                 detached = True
-            except Exception:
-                pass
+        except (NotImplementedError, Exception):
+            pass
         usb.util.claim_interface(dev, iface_num)
         try:
             chunk_size = 4096
