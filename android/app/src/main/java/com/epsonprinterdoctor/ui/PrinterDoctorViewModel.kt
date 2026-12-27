@@ -2,11 +2,16 @@ package com.epsonprinterdoctor.ui
 
 import android.app.Application
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.epsonprinterdoctor.protocol.AndroidUsbTransport
+import com.epsonprinterdoctor.protocol.BorderlessExpansion
 import com.epsonprinterdoctor.protocol.DiagnosticReport
 import com.epsonprinterdoctor.protocol.DiscoveredNetworkPrinter
 import com.epsonprinterdoctor.protocol.DiscoveredUsbPrinter
@@ -14,13 +19,23 @@ import com.epsonprinterdoctor.protocol.EpsonCtrl
 import com.epsonprinterdoctor.protocol.EpsonPrinter
 import com.epsonprinterdoctor.protocol.EpsonTransport
 import com.epsonprinterdoctor.protocol.Escp2Commands
+import com.epsonprinterdoctor.protocol.Escp2RasterEncoder
+import com.epsonprinterdoctor.protocol.ImageScaleMode
 import com.epsonprinterdoctor.protocol.MaintenanceOpDef
+import com.epsonprinterdoctor.protocol.MediaType
 import com.epsonprinterdoctor.protocol.ModelDatabase
+import com.epsonprinterdoctor.protocol.PaperSize
+import com.epsonprinterdoctor.protocol.PrintDirection
 import com.epsonprinterdoctor.protocol.PrintJobSender
+import com.epsonprinterdoctor.protocol.PrintJobSettings
+import com.epsonprinterdoctor.protocol.PrintQuality
 import com.epsonprinterdoctor.protocol.PrintTransportPreference
 import com.epsonprinterdoctor.protocol.PrinterDiscovery
 import com.epsonprinterdoctor.protocol.PrinterModelConfig
+import com.epsonprinterdoctor.protocol.RgbImage
 import com.epsonprinterdoctor.protocol.SnmpEpsonTransport
+import com.epsonprinterdoctor.protocol.TestChartGenerator
+import com.epsonprinterdoctor.protocol.TestChartKind
 import com.epsonprinterdoctor.protocol.UsbD4EpsonTransport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,6 +50,8 @@ import kotlinx.coroutines.withContext
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 enum class ConnectionMode {
     USB, WIFI
@@ -68,6 +85,12 @@ data class DoctorUiState(
     val busyLabel: String = "",
     val headline: String = "Ready — tap Detect or choose a printer",
     val report: DiagnosticReport? = null,
+    val selectedChart: TestChartKind = TestChartKind.CMYK_GRADIENT,
+    val printSettings: PrintJobSettings = PrintJobSettings(),
+    val customImageName: String? = null,
+    val customImageWidth: Int = 0,
+    val customImageHeight: Int = 0,
+    val previewBitmap: Bitmap? = null,
     val errorSearchQuery: String = "",
     val errorKindFilter: String? = null,
     val eepromStartHex: String = "0x0000",
@@ -98,6 +121,8 @@ class PrinterDoctorViewModel(application: Application) : AndroidViewModel(applic
 
     private var pendingAfterUsbPermission: (() -> Unit)? = null
     private var liveMonitorJob: Job? = null
+    private var previewJob: Job? = null
+    private var customRgbImage: RgbImage? = null
 
     init {
         appendLog(
@@ -106,6 +131,7 @@ class PrinterDoctorViewModel(application: Application) : AndroidViewModel(applic
                 "${modelDatabase.fatalCatalog.size} error codes."
         )
         refreshUsbList(autoSelect = true)
+        refreshPrintPreview()
     }
 
     fun currentModelConfig(): PrinterModelConfig? = modelDatabase.get(_uiState.value.selectedModel)
@@ -458,6 +484,253 @@ class PrinterDoctorViewModel(application: Application) : AndroidViewModel(applic
             liveMonitorJob = null
             _uiState.update { it.copy(liveMonitorActive = false) }
             appendLog("Live status monitor stopped.")
+        }
+    }
+
+    // ------------------------------------------------------------- Image Print Test & Borderless
+
+    fun setTestChartKind(kind: TestChartKind) {
+        _uiState.update { it.copy(selectedChart = kind) }
+        refreshPrintPreview()
+    }
+
+    fun setPrintQuality(quality: PrintQuality) {
+        _uiState.update { it.copy(printSettings = it.printSettings.copy(quality = quality)) }
+    }
+
+    fun setPaperSize(size: PaperSize) {
+        _uiState.update { it.copy(printSettings = it.printSettings.copy(paperSize = size)) }
+        refreshPrintPreview()
+    }
+
+    fun setMediaType(media: MediaType) {
+        _uiState.update { it.copy(printSettings = it.printSettings.copy(mediaType = media)) }
+    }
+
+    fun setBorderless(enabled: Boolean) {
+        _uiState.update { s ->
+            val nextScale = if (enabled && s.printSettings.scaleMode == ImageScaleMode.FIT) {
+                ImageScaleMode.FILL
+            } else {
+                s.printSettings.scaleMode
+            }
+            s.copy(
+                printSettings = s.printSettings.copy(
+                    borderless = enabled,
+                    scaleMode = nextScale
+                )
+            )
+        }
+        refreshPrintPreview()
+    }
+
+    fun setBorderlessExpansion(expansion: BorderlessExpansion) {
+        _uiState.update { it.copy(printSettings = it.printSettings.copy(borderlessExpansion = expansion)) }
+    }
+
+    fun setMonochrome(monochrome: Boolean) {
+        _uiState.update { it.copy(printSettings = it.printSettings.copy(monochrome = monochrome)) }
+        refreshPrintPreview()
+    }
+
+    fun setPrintDirection(direction: PrintDirection) {
+        _uiState.update { it.copy(printSettings = it.printSettings.copy(direction = direction)) }
+    }
+
+    fun setQuietMode(quiet: Boolean) {
+        _uiState.update { it.copy(printSettings = it.printSettings.copy(quietMode = quiet)) }
+    }
+
+    fun setImageScaleMode(scaleMode: ImageScaleMode) {
+        _uiState.update { it.copy(printSettings = it.printSettings.copy(scaleMode = scaleMode)) }
+        refreshPrintPreview()
+    }
+
+    fun loadCustomImage(uri: Uri) {
+        viewModelScope.launch {
+            setBusy(true, "Loading image…")
+            try {
+                val app = getApplication<Application>()
+                val (displayName, rgb) = withContext(Dispatchers.IO) {
+                    val name = resolveDisplayName(app, uri)
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    app.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, bounds)
+                    } ?: throw IllegalStateException("Could not open selected image.")
+                    require(bounds.outWidth > 0 && bounds.outHeight > 0) {
+                        "Unsupported or unreadable image format."
+                    }
+
+                    // Downsample very large photos to <= 2048px on longest edge to keep memory smooth
+                    var sample = 1
+                    val maxEdge = max(bounds.outWidth, bounds.outHeight)
+                    while (maxEdge / sample > 2048) {
+                        sample *= 2
+                    }
+
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    val decoded = app.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, decodeOpts)
+                    } ?: throw IllegalStateException("Image decode failed.")
+
+                    val argbBmp = if (decoded.config != Bitmap.Config.ARGB_8888) {
+                        decoded.copy(Bitmap.Config.ARGB_8888, false).also { decoded.recycle() }
+                    } else {
+                        decoded
+                    }
+                    val w = argbBmp.width
+                    val h = argbBmp.height
+                    val pixels = IntArray(w * h)
+                    argbBmp.getPixels(pixels, 0, w, 0, 0, w, h)
+                    argbBmp.recycle()
+                    name to RgbImage(w, h, pixels)
+                }
+
+                customRgbImage = rgb
+                _uiState.update {
+                    it.copy(
+                        selectedChart = TestChartKind.CUSTOM_IMAGE,
+                        customImageName = displayName,
+                        customImageWidth = rgb.width,
+                        customImageHeight = rgb.height
+                    )
+                }
+                appendLog("Loaded custom image '$displayName' (${rgb.width}×${rgb.height} px).")
+                refreshPrintPreview()
+            } catch (e: Exception) {
+                appendLog("Image load error: ${e.message}")
+                showDialog("Image Load Failed", e.message ?: "Unable to read image")
+            } finally {
+                setBusy(false)
+            }
+        }
+    }
+
+    private fun resolveDisplayName(app: Application, uri: Uri): String {
+        app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val s = c.getString(idx)
+                    if (!s.isNullOrBlank()) return s
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/') ?: "image"
+    }
+
+    private fun refreshPrintPreview() {
+        previewJob?.cancel()
+        val state = _uiState.value
+        val chart = state.selectedChart
+        val settings = state.printSettings
+        val customImg = customRgbImage
+
+        previewJob = viewModelScope.launch(Dispatchers.Default) {
+            val previewW = 280
+            val aspect = settings.paperSize.heightMm / settings.paperSize.widthMm
+            val previewH = (previewW * aspect).roundToInt().coerceIn(160, 480)
+            val rawRgb = if (chart == TestChartKind.CUSTOM_IMAGE && customImg != null) {
+                Escp2RasterEncoder.resampleToCanvas(
+                    source = customImg,
+                    targetW = previewW,
+                    targetH = previewH,
+                    hDpi = 100,
+                    vDpi = 100,
+                    scaleMode = settings.scaleMode
+                )
+            } else {
+                TestChartGenerator.generate(
+                    kind = if (chart == TestChartKind.CUSTOM_IMAGE) TestChartKind.CMYK_GRADIENT else chart,
+                    width = previewW,
+                    height = previewH
+                )
+            }
+            val displayPixels = if (settings.monochrome) {
+                IntArray(rawRgb.argb.size) { i ->
+                    val p = rawRgb.argb[i]
+                    val r = (p ushr 16) and 0xFF
+                    val g = (p ushr 8) and 0xFF
+                    val b = p and 0xFF
+                    val lum = (0.299 * r + 0.587 * g + 0.114 * b).roundToInt().coerceIn(0, 255)
+                    (0xFF shl 24) or (lum shl 16) or (lum shl 8) or lum
+                }
+            } else {
+                rawRgb.argb
+            }
+            val bmp = Bitmap.createBitmap(displayPixels, rawRgb.width, rawRgb.height, Bitmap.Config.ARGB_8888)
+            _uiState.update { it.copy(previewBitmap = bmp) }
+        }
+    }
+
+    fun printImageTest(requestUsbPermission: (UsbDevice) -> Unit) {
+        if (_uiState.value.busy) return
+        val state = _uiState.value
+        val settings = state.printSettings
+        val chart = state.selectedChart
+        val customImg = customRgbImage
+
+        if (chart == TestChartKind.CUSTOM_IMAGE && customImg == null) {
+            showDialog("No Image Selected", "Tap 'Pick Photo / Image' first, or choose one of the built-in diagnostic charts.")
+            return
+        }
+        if (!ensureTransportReady(state, requestUsbPermission) { printImageTest(requestUsbPermission) }) return
+
+        val jobLabel = if (chart == TestChartKind.CUSTOM_IMAGE) {
+            "Image Test (${state.customImageName ?: "photo"})"
+        } else {
+            chart.label
+        }
+
+        viewModelScope.launch {
+            setBusy(true, "Rasterizing ${settings.quality.label}…")
+            try {
+                val (targetW, targetH) = Escp2RasterEncoder.computeTargetSize(settings)
+                val escp2Bytes = withContext(Dispatchers.Default) {
+                    val src = if (chart == TestChartKind.CUSTOM_IMAGE) {
+                        customImg!!
+                    } else {
+                        TestChartGenerator.generate(chart, targetW, targetH)
+                    }
+                    Escp2RasterEncoder.encodeImage(
+                        source = src,
+                        settings = settings,
+                        alreadyResampled = (chart != TestChartKind.CUSTOM_IMAGE)
+                    )
+                }
+
+                val summary = buildString {
+                    append("${settings.quality.label}, ${settings.paperSize.label}, ${settings.mediaType.label}")
+                    if (settings.borderless) {
+                        append(", Borderless (${settings.borderlessExpansion.label})")
+                    } else {
+                        append(", Margin ${settings.marginMm.roundToInt()}mm")
+                    }
+                    if (settings.monochrome) append(", Monochrome")
+                    if (settings.quietMode) append(", Quiet")
+                    append(" • ${targetW}×${targetH}px • ${escp2Bytes.size / 1024} KB ESC/P-2")
+                }
+
+                val msg = if (state.dryRun) {
+                    "Dry run: $jobLabel encoded cleanly ($summary)."
+                } else {
+                    setBusy(true, "Sending ${escp2Bytes.size / 1024} KB to printer…")
+                    val sent = withContext(Dispatchers.IO) {
+                        sendPrintBytes(state, escp2Bytes, jobLabel)
+                    }
+                    "$jobLabel sent ($sent).\n\nSettings: $summary"
+                }
+                appendLog(msg.replace("\n\n", " — "))
+                showDialog(jobLabel, msg)
+            } catch (e: Exception) {
+                appendLog("$jobLabel error: ${e.message}")
+                showDialog("$jobLabel Failed", e.message ?: "Raster or transport error")
+            } finally {
+                setBusy(false)
+            }
         }
     }
 

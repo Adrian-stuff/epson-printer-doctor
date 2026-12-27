@@ -1,7 +1,9 @@
 package com.epsonprinterdoctor.ui
 
 import android.hardware.usb.UsbDevice
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -29,8 +32,10 @@ import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
@@ -71,19 +76,29 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.epsonprinterdoctor.protocol.BorderlessExpansion
 import com.epsonprinterdoctor.protocol.DiagnosticReport
 import com.epsonprinterdoctor.protocol.EpsonPrinter
 import com.epsonprinterdoctor.protocol.Escp2Commands
+import com.epsonprinterdoctor.protocol.Escp2RasterEncoder
 import com.epsonprinterdoctor.protocol.FatalCatalogEntry
+import com.epsonprinterdoctor.protocol.ImageScaleMode
 import com.epsonprinterdoctor.protocol.MaintenanceOpDef
+import com.epsonprinterdoctor.protocol.MediaType
+import com.epsonprinterdoctor.protocol.PaperSize
+import com.epsonprinterdoctor.protocol.PrintDirection
+import com.epsonprinterdoctor.protocol.PrintQuality
 import com.epsonprinterdoctor.protocol.PrintTransportPreference
 import com.epsonprinterdoctor.protocol.PrinterModelConfig
+import com.epsonprinterdoctor.protocol.TestChartKind
 
 private sealed class PendingConfirmAction {
     data object ResetWaste : PendingConfirmAction()
@@ -103,6 +118,7 @@ private val TechnicalInputOptions = KeyboardOptions(
 fun DoctorApp(
     viewModel: PrinterDoctorViewModel,
     onRequestUsbPermission: (UsbDevice) -> Unit,
+    onPickImage: () -> Unit,
     onShareText: (title: String, text: String) -> Unit
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -177,25 +193,31 @@ fun DoctorApp(
                 Tab(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    text = { Text("Overview", maxLines = 1, fontSize = 12.sp) },
+                    text = { Text("Status", maxLines = 1, fontSize = 11.sp) },
                     icon = { Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(18.dp)) }
                 )
                 Tab(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    text = { Text("Clean", maxLines = 1, fontSize = 12.sp) },
-                    icon = { Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                    text = { Text("Print", maxLines = 1, fontSize = 11.sp) },
+                    icon = { Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(18.dp)) }
                 )
                 Tab(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    text = { Text("Errors", maxLines = 1, fontSize = 12.sp) },
-                    icon = { Icon(Icons.Default.ErrorOutline, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                    text = { Text("Clean", maxLines = 1, fontSize = 11.sp) },
+                    icon = { Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(18.dp)) }
                 )
                 Tab(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
-                    text = { Text("Debug", maxLines = 1, fontSize = 12.sp) },
+                    text = { Text("Errors", maxLines = 1, fontSize = 11.sp) },
+                    icon = { Icon(Icons.Default.ErrorOutline, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                )
+                Tab(
+                    selected = selectedTab == 4,
+                    onClick = { selectedTab = 4 },
+                    text = { Text("Debug", maxLines = 1, fontSize = 11.sp) },
                     icon = { Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(18.dp)) }
                 )
             }
@@ -210,7 +232,22 @@ fun DoctorApp(
                         }
                     }
                 )
-                1 -> MaintenanceTab(
+                1 -> PrintTestTab(
+                    state = state,
+                    onSelectChart = viewModel::setTestChartKind,
+                    onPickImage = onPickImage,
+                    onQualityChange = viewModel::setPrintQuality,
+                    onPaperSizeChange = viewModel::setPaperSize,
+                    onMediaTypeChange = viewModel::setMediaType,
+                    onBorderlessChange = viewModel::setBorderless,
+                    onBorderlessExpansionChange = viewModel::setBorderlessExpansion,
+                    onScaleModeChange = viewModel::setImageScaleMode,
+                    onDirectionChange = viewModel::setPrintDirection,
+                    onMonochromeChange = viewModel::setMonochrome,
+                    onQuietModeChange = viewModel::setQuietMode,
+                    onPrint = { viewModel.printImageTest(onRequestUsbPermission) }
+                )
+                2 -> MaintenanceTab(
                     state = state,
                     modelConfig = modelConfig,
                     onRunServiceClean = { op -> viewModel.runModelMaintenanceOp(op, onRequestUsbPermission) },
@@ -252,13 +289,13 @@ fun DoctorApp(
                     onResetWaste = { pendingConfirm = PendingConfirmAction.ResetWaste },
                     onTempReset = { pendingConfirm = PendingConfirmAction.TempReset }
                 )
-                2 -> ErrorsAndStatsTab(
+                3 -> ErrorsAndStatsTab(
                     state = state,
                     catalogResults = catalogResults,
                     onSearchQueryChange = viewModel::setErrorSearchQuery,
                     onKindFilterChange = viewModel::setErrorKindFilter
                 )
-                3 -> DebugTab(
+                4 -> DebugTab(
                     state = state,
                     onDryRunChange = viewModel::setDryRun,
                     onVerboseTraceChange = viewModel::setVerboseTrace,
@@ -687,6 +724,343 @@ private fun OverviewTab(
                 Spacer(Modifier.width(6.dp))
                 Text("Export / Share Diagnostic Report")
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PrintTestTab(
+    state: DoctorUiState,
+    onSelectChart: (TestChartKind) -> Unit,
+    onPickImage: () -> Unit,
+    onQualityChange: (PrintQuality) -> Unit,
+    onPaperSizeChange: (PaperSize) -> Unit,
+    onMediaTypeChange: (MediaType) -> Unit,
+    onBorderlessChange: (Boolean) -> Unit,
+    onBorderlessExpansionChange: (BorderlessExpansion) -> Unit,
+    onScaleModeChange: (ImageScaleMode) -> Unit,
+    onDirectionChange: (PrintDirection) -> Unit,
+    onMonochromeChange: (Boolean) -> Unit,
+    onQuietModeChange: (Boolean) -> Unit,
+    onPrint: () -> Unit
+) {
+    val settings = state.printSettings
+    val (targetW, targetH) = remember(settings) { Escp2RasterEncoder.computeTargetSize(settings) }
+    val paperAspect = remember(settings.paperSize) {
+        (settings.paperSize.widthMm / settings.paperSize.heightMm).toFloat()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (state.dryRun) {
+            Text(
+                text = "Dry-run mode is ON — image rasterization will run & report exact ESC/P-2 size without printing.",
+                style = MaterialTheme.typography.labelMedium,
+                color = StatusOrange
+            )
+        }
+
+        // 1. Live Page Preview Card
+        SectionCard(
+            title = "Print Preview",
+            trailing = {
+                Text(
+                    text = if (settings.borderless) "BORDERLESS" else "MARGIN ${settings.marginMm.toInt()}mm",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = if (settings.borderless) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        ) {
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .height(210.dp)
+                        .aspectRatio(paperAspect)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.White)
+                        .border(
+                            width = 1.5.dp,
+                            color = if (settings.borderless) MaterialTheme.colorScheme.primary else Color(0xFFBDBDBD),
+                            shape = RoundedCornerShape(4.dp)
+                        )
+                        .padding(if (settings.borderless) 0.dp else 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val bmp = state.previewBitmap
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "Print test preview",
+                            contentScale = ContentScale.FillBounds,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                    }
+                }
+            }
+            Text(
+                text = "Output: ${targetW}×${targetH} px @ ${settings.quality.hDpi}×${settings.quality.vDpi} DPI • " +
+                    "${settings.paperSize.label} • ${if (settings.monochrome) "Mono (K)" else "CMYK 2-bit VSD"}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        // 2. Test Chart or Custom Photo Source
+        SectionCard(title = "Test Image / Diagnostic Chart") {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                for (kind in listOf(
+                    TestChartKind.CMYK_GRADIENT,
+                    TestChartKind.BORDERLESS_CALIBRATION,
+                    TestChartKind.BANDING_ALIGNMENT,
+                    TestChartKind.CUSTOM_IMAGE
+                )) {
+                    FilterChip(
+                        selected = state.selectedChart == kind,
+                        onClick = { onSelectChart(kind) },
+                        label = { Text(kind.label, fontSize = 12.sp) }
+                    )
+                }
+            }
+            OutlinedButton(
+                onClick = onPickImage,
+                enabled = !state.busy,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (state.customImageName != null) {
+                        "Picked: ${state.customImageName} (${state.customImageWidth}×${state.customImageHeight})"
+                    } else {
+                        "Pick Photo / Image from Device…"
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        // 3. Quality Level
+        SectionCard(title = "Print Quality Level") {
+            Text(
+                text = "Controls ESC/P-2 raster DPI (ESC ( D), print method (ESC ( m), and variable droplet size (ESC ( e).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                for (q in PrintQuality.entries) {
+                    FilterChip(
+                        selected = settings.quality == q,
+                        onClick = { onQualityChange(q) },
+                        label = { Text(q.label, fontSize = 12.sp) }
+                    )
+                }
+            }
+        }
+
+        // 4. Borderless & Scaling
+        SectionCard(title = "Borderless & Image Scaling") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Borderless Printing (Full Bleed)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Sends US 00 02 + FP 0xFFB0 & expands image past paper edges to eliminate white borders.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = settings.borderless,
+                    onCheckedChange = onBorderlessChange,
+                    enabled = !state.busy
+                )
+            }
+
+            if (settings.borderless) {
+                Text(
+                    text = "Overspray / Bleed Expansion",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    for (exp in BorderlessExpansion.entries) {
+                        FilterChip(
+                            selected = settings.borderlessExpansion == exp,
+                            onClick = { onBorderlessExpansionChange(exp) },
+                            label = { Text(exp.label, fontSize = 12.sp) }
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = "Image Scaling",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                for (mode in ImageScaleMode.entries) {
+                    FilterChip(
+                        selected = settings.scaleMode == mode,
+                        onClick = { onScaleModeChange(mode) },
+                        label = { Text(mode.label, fontSize = 12.sp) }
+                    )
+                }
+            }
+        }
+
+        // 5. Paper Size, Media Type & Head Options
+        SectionCard(title = "Paper, Media & Printhead Options") {
+            Text(
+                text = "Paper Size",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                for (p in PaperSize.entries) {
+                    FilterChip(
+                        selected = settings.paperSize == p,
+                        onClick = { onPaperSizeChange(p) },
+                        label = { Text(p.label, fontSize = 12.sp) }
+                    )
+                }
+            }
+
+            Text(
+                text = "Media Type",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                for (m in MediaType.entries) {
+                    FilterChip(
+                        selected = settings.mediaType == m,
+                        onClick = { onMediaTypeChange(m) },
+                        label = { Text(m.label, fontSize = 12.sp) }
+                    )
+                }
+            }
+
+            Text(
+                text = "Print Direction (ESC U)",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                for (d in PrintDirection.entries) {
+                    FilterChip(
+                        selected = settings.direction == d,
+                        onClick = { onDirectionChange(d) },
+                        label = { Text(d.label, fontSize = 12.sp) }
+                    )
+                }
+            }
+
+            HorizontalDivider()
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Monochrome (Black Ink Only)", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "Prints pure K channel (ESC ( K = 01) for crisp text & B&W nozzle verification.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = settings.monochrome,
+                    onCheckedChange = onMonochromeChange,
+                    enabled = !state.busy
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Quiet / Silent Mode (US 05)", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "Reduces carriage speed and acoustic noise during printing.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = settings.quietMode,
+                    onCheckedChange = onQuietModeChange,
+                    enabled = !state.busy
+                )
+            }
+        }
+
+        // 6. Primary Action Button
+        Button(
+            onClick = onPrint,
+            enabled = !state.busy,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+        ) {
+            Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = if (state.dryRun) {
+                    "Simulate Print Test (${settings.quality.label})"
+                } else {
+                    "Print Image Test (${settings.quality.label})"
+                },
+                fontWeight = FontWeight.SemiBold
+            )
         }
     }
 }

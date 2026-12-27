@@ -35,6 +35,17 @@ Double-click **Epson Printer Doctor.app** (keep it inside the repo folder). Clic
 - **Status, errors & Live 3s Monitor**: live status, current error & warnings, firmware,
   serial number, printhead ID, power-off timer, cartridges, ink & waste pad bars (orange
   at 85%, red when full), plus a **Dry run** mode toggle
+- **Image & print test (Quality + Borderless)**:
+  - Print built-in diagnostic charts (**CMYK Gradients & Swatches**, **Borderless & Margin
+    Calibration Frame**, **Banding & Alignment Grid**) or any custom photo/image
+  - 4 ESC/P-2 quality levels: **Draft** (`360×120`), **Normal** (`360×180`), **High**
+    (`360×360`), and **Best Photo** (`720×360` with VSD variable droplets)
+  - **Borderless printing** (`US 00 02` + `FP 0xFFB0` + negative/bleed `ESC ( c` / `ESC ( S`)
+    with selectable overspray expansion (**Min 1.5 mm**, **Standard 3.0 mm**, **Max 5.0 mm**)
+    and image scaling (**Fit**, **Fill / Crop**, **Stretch**)
+  - Paper sizes (`A4`, `Letter`, `4×6 Photo`, `5×7 Photo`, `A5`, `Legal`), media types
+    (`Plain`, `Matte`, `Glossy`), print direction (`Auto`, `Bi-di`, `Uni-di`), **Monochrome**
+    mode, **Quiet / Silent** mode, and optional `.prn` ESC/P-2 stream export
 - **Cleaning & tests**:
   - Model-specific service cleaning levels (**Gentle**, **Normal**, **Medium**, **Strong** / **BLK**, **YMC**, **ALL**)
   - Universal ESC/P-2 **Head Cleaning** (All / Black / Color) and **Power Cleaning** (All / Black / Color)
@@ -64,6 +75,8 @@ Double-click **Epson Printer Doctor.app** (keep it inside the repo folder). Clic
 ./epson-debug ink-flush                    # initial ink charge / deep ink flush (asks for YES)
 ./epson-debug nozzle-check [--alt]         # print nozzle check pattern (Wi-Fi or USB)
 ./epson-debug color-test                   # print CMYK color & droplet test pattern
+./epson-debug print-test borderless --quality high --paper 4x6 --media glossy --borderless
+./epson-debug print-image photo.jpg --quality best --paper a4 --borderless --bleed standard
 ./epson-debug eject                        # feed / eject current page
 ./epson-debug reset-waste                  # reset waste counters (asks for YES first)
 ./epson-debug temp-reset                   # Epson's temporary reset, for locked firmware

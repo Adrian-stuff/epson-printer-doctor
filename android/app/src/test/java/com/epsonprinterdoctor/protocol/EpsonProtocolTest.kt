@@ -637,4 +637,107 @@ class EpsonProtocolTest {
 
         override fun close() {}
     }
+
+    @Test
+    fun escp2RasterRleRoundTripAndQualityBorderlessEncoding() {
+        // 1. PackBits RLE round-trip across runs, literals, and mixed sequences
+        val sample = ByteArray(400) { i ->
+            when {
+                i in 0 until 50 -> 0x00
+                i in 50 until 90 -> (i * 17 and 0xFF).toByte()
+                i in 90 until 260 -> 0xAA.toByte()
+                else -> (i and 0xFF).toByte()
+            }
+        }
+        val encoded = Escp2RasterEncoder.rleEncode(sample)
+        assertTrue("RLE should compress repeated runs", encoded.size < sample.size)
+        // Decode back
+        val decoded = java.io.ByteArrayOutputStream()
+        var i = 0
+        while (i < encoded.size) {
+            val ctrl = encoded[i++].toInt() and 0xFF
+            if (ctrl <= 127) {
+                val cnt = ctrl + 1
+                decoded.write(encoded, i, cnt)
+                i += cnt
+            } else {
+                val cnt = 257 - ctrl
+                val b = encoded[i++]
+                repeat(cnt) { decoded.write(b.toInt() and 0xFF) }
+            }
+        }
+        assertArrayEquals(sample, decoded.toByteArray())
+
+        // 2. Borderless 4x6 Glossy Best Photo encoding
+        val borderlessSettings = PrintJobSettings(
+            quality = PrintQuality.BEST,
+            paperSize = PaperSize.PHOTO_4X6,
+            mediaType = MediaType.GLOSSY,
+            borderless = true,
+            borderlessExpansion = BorderlessExpansion.STANDARD,
+            monochrome = false,
+            direction = PrintDirection.UNIDIRECTIONAL,
+            quietMode = true,
+            scaleMode = ImageScaleMode.FILL
+        )
+        val tinyImg = TestChartGenerator.generate(TestChartKind.BORDERLESS_CALIBRATION, 96, 128)
+        val borderlessBytes = Escp2RasterEncoder.encodeImage(tinyImg, borderlessSettings)
+        val borderlessHex = EpsonCtrl.toHex(borderlessBytes)
+
+        // MI: 00 01 02(Glossy) 0A(4x6)
+        assertTrue("Expected MI glossy 4x6", borderlessHex.contains("4D 49 04 00 00 01 02 0A"))
+        // US 00 02 (Borderless)
+        assertTrue("Expected US 00 02 borderless", borderlessHex.contains("55 53 03 00 00 00 02"))
+        // US 05 01 (Quiet)
+        assertTrue("Expected US 05 01 quiet", borderlessHex.contains("55 53 03 00 00 05 01"))
+        // FP 00 B0 FF (Borderless horizontal print position)
+        assertTrue("Expected FP 0xFFB0 borderless", borderlessHex.contains("46 50 03 00 00 B0 FF"))
+        // ESC U 01 (Uni-directional)
+        assertTrue("Expected ESC U 01 unidi", borderlessHex.contains("1B 55 01"))
+        // ESC ( K 02 00 00 02 (Color)
+        assertTrue("Expected ESC ( K color", borderlessHex.contains("1B 28 4B 02 00 00 02"))
+        // ESC ( D: 14400 (40 38), v=14400/360=40 (28), h=14400/720=20 (14)
+        assertTrue("Expected ESC ( D 720x360", borderlessHex.contains("1B 28 44 04 00 40 38 28 14"))
+        // ESC ( m 0x13 (super fine) & ESC ( e 0x13 (VSD3)
+        assertTrue("Expected ESC ( m 0x13", borderlessHex.contains("1B 28 6D 01 00 13"))
+        assertTrue("Expected ESC ( e 0x13", borderlessHex.contains("1B 28 65 02 00 00 13"))
+        // Contains all 4 CMYK ESC i channels
+        assertTrue(borderlessHex.contains("1B 69 00 01 02"))
+        assertTrue(borderlessHex.contains("1B 69 02 01 02"))
+        assertTrue(borderlessHex.contains("1B 69 01 01 02"))
+        assertTrue(borderlessHex.contains("1B 69 04 01 02"))
+
+        // 3. Standard Margin Draft Monochrome A4 encoding
+        val monoSettings = PrintJobSettings(
+            quality = PrintQuality.DRAFT,
+            paperSize = PaperSize.A4,
+            mediaType = MediaType.PLAIN,
+            borderless = false,
+            monochrome = true,
+            direction = PrintDirection.BIDIRECTIONAL,
+            quietMode = false
+        )
+        val cmykChart = TestChartGenerator.generate(TestChartKind.CMYK_GRADIENT, 80, 100)
+        val monoBytes = Escp2RasterEncoder.encodeImage(cmykChart, monoSettings)
+        val monoHex = EpsonCtrl.toHex(monoBytes)
+
+        assertTrue("Expected US 00 00 standard margin", monoHex.contains("55 53 03 00 00 00 00"))
+        assertTrue("Expected US 04 00 economy fast", monoHex.contains("55 53 03 00 00 04 00"))
+        assertTrue("Expected FP 00 00 00 standard", monoHex.contains("46 50 03 00 00 00 00"))
+        assertTrue("Expected ESC ( K mono", monoHex.contains("1B 28 4B 02 00 00 01"))
+        // ESC ( D: 14400 (40 38), v=14400/120=120 (78), h=14400/360=40 (28)
+        assertTrue("Expected ESC ( D 360x120", monoHex.contains("1B 28 44 04 00 40 38 78 28"))
+        // Only Black channel emitted in monochrome mode
+        assertTrue(monoHex.contains("1B 69 00 01 02"))
+        assertFalse(monoHex.contains("1B 69 02 01 02"))
+
+        // 4. Banding & alignment chart produces non-empty raster
+        val banding = TestChartGenerator.generate(TestChartKind.BANDING_ALIGNMENT, 120, 160)
+        assertEquals(120 * 160, banding.argb.size)
+        val bandingBytes = Escp2RasterEncoder.encodeImage(
+            banding,
+            PrintJobSettings(quality = PrintQuality.HIGH, paperSize = PaperSize.PHOTO_4X6)
+        )
+        assertTrue(bandingBytes.size > 500)
+    }
 }

@@ -1,7 +1,8 @@
-"""Epson Printer Doctor: desktop/macOS GUI with full Android v1.1.0 feature parity.
+"""Epson Printer Doctor: desktop/macOS GUI with full Android v1.2.0 feature parity.
 
 Detect the printer, read live status/errors/ink/waste/counters/hardware IDs,
-run multi-level head cleaning, power cleaning, ink flush/charge, nozzle & color
+print multi-quality & borderless diagnostic charts or custom images, run
+multi-level head cleaning, power cleaning, ink flush/charge, nozzle & color
 test patterns, search all 458 Epson fatal error codes offline, inspect/backup
 EEPROM, and send raw EPSON-CTRL commands.
 """
@@ -18,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import epson_mac  # noqa: E402  (detection helpers, model list)
+import escp2_raster as er  # noqa: E402
 import printer_core  # noqa: E402
 import printer_maintenance as pm  # noqa: E402
 
@@ -155,6 +157,7 @@ class App(tk.Tk):
         tabs.pack(fill="both", expand=True, **pad)
         self.tabs = tabs
 
+        self._build_print_test_tab(tabs)
         self._build_cleaning_tab(tabs)
         self.fatal = self._table(
             tabs, ("slot", "kind", "code", "meaning"),
@@ -178,6 +181,207 @@ class App(tk.Tk):
 
         self._refresh_model_cleaning_buttons()
         self._update_lookup_table()
+
+    def _build_print_test_tab(self, tabs):
+        f = ttk.Frame(tabs, padding=8)
+        tabs.add(f, text="Image & print test")
+
+        # Row 1: Source chart or custom image file
+        src_box = ttk.LabelFrame(f, text="Test Image / Diagnostic Chart")
+        src_box.pack(fill="x", pady=(0, 6))
+        r1 = ttk.Frame(src_box)
+        r1.pack(fill="x", padx=6, pady=4)
+        self.pt_source = tk.StringVar(value="cmyk")
+        for key, lbl in (
+            ("cmyk", "CMYK Gradients"),
+            ("borderless", "Borderless Frame"),
+            ("banding", "Banding & Align"),
+            ("custom", "Custom Image"),
+        ):
+            ttk.Radiobutton(
+                r1, text=lbl, variable=self.pt_source, value=key,
+                command=self._update_print_test_summary,
+            ).pack(side="left", padx=(0, 10))
+        ttk.Button(r1, text="Choose Image…", command=self._pick_print_image).pack(side="left", padx=(6, 6))
+        self.pt_image_path = tk.StringVar(value="")
+        self.pt_image_lbl = ttk.Label(r1, text="(no file chosen)")
+        self.pt_image_lbl.pack(side="left")
+
+        # Row 2: Quality, Paper, Media, Direction
+        opt_box = ttk.LabelFrame(f, text="Quality, Paper, Borderless & Printhead Options")
+        opt_box.pack(fill="x", pady=(0, 6))
+        g = ttk.Frame(opt_box)
+        g.pack(fill="x", padx=6, pady=4)
+
+        ttk.Label(g, text="Quality:").grid(row=0, column=0, sticky="w", padx=(0, 4), pady=2)
+        self.pt_quality = tk.StringVar(value="normal")
+        cb_q = ttk.Combobox(g, textvariable=self.pt_quality, state="readonly", width=10,
+                            values=tuple(er.QUALITIES.keys()))
+        cb_q.grid(row=0, column=1, sticky="w", padx=(0, 12))
+        cb_q.bind("<<ComboboxSelected>>", lambda _e: self._update_print_test_summary())
+
+        ttk.Label(g, text="Paper:").grid(row=0, column=2, sticky="w", padx=(0, 4))
+        self.pt_paper = tk.StringVar(value="a4")
+        cb_p = ttk.Combobox(g, textvariable=self.pt_paper, state="readonly", width=8,
+                            values=tuple(er.PAPER_SIZES.keys()))
+        cb_p.grid(row=0, column=3, sticky="w", padx=(0, 12))
+        cb_p.bind("<<ComboboxSelected>>", lambda _e: self._update_print_test_summary())
+
+        ttk.Label(g, text="Media:").grid(row=0, column=4, sticky="w", padx=(0, 4))
+        self.pt_media = tk.StringVar(value="plain")
+        cb_m = ttk.Combobox(g, textvariable=self.pt_media, state="readonly", width=8,
+                            values=tuple(er.MEDIA_TYPES.keys()))
+        cb_m.grid(row=0, column=5, sticky="w", padx=(0, 12))
+        cb_m.bind("<<ComboboxSelected>>", lambda _e: self._update_print_test_summary())
+
+        ttk.Label(g, text="Direction:").grid(row=0, column=6, sticky="w", padx=(0, 4))
+        self.pt_dir = tk.StringVar(value="auto")
+        cb_d = ttk.Combobox(g, textvariable=self.pt_dir, state="readonly", width=8,
+                            values=tuple(er.DIRECTIONS.keys()))
+        cb_d.grid(row=0, column=7, sticky="w")
+
+        # Row 2b: Borderless, Bleed, Scale, Monochrome, Quiet
+        self.pt_borderless = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            g, text="Borderless (Full Bleed)", variable=self.pt_borderless,
+            command=self._on_borderless_toggled,
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 2))
+
+        ttk.Label(g, text="Bleed:").grid(row=1, column=2, sticky="w", padx=(0, 4), pady=(6, 2))
+        self.pt_bleed = tk.StringVar(value="standard")
+        cb_b = ttk.Combobox(g, textvariable=self.pt_bleed, state="readonly", width=10,
+                            values=tuple(er.BLEED_EXPANSIONS.keys()))
+        cb_b.grid(row=1, column=3, sticky="w", padx=(0, 12), pady=(6, 2))
+        cb_b.bind("<<ComboboxSelected>>", lambda _e: self._update_print_test_summary())
+
+        ttk.Label(g, text="Scale:").grid(row=1, column=4, sticky="w", padx=(0, 4), pady=(6, 2))
+        self.pt_scale = tk.StringVar(value="fit")
+        cb_s = ttk.Combobox(g, textvariable=self.pt_scale, state="readonly", width=8,
+                            values=er.SCALE_MODES)
+        cb_s.grid(row=1, column=5, sticky="w", padx=(0, 12), pady=(6, 2))
+
+        self.pt_mono = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            g, text="Monochrome", variable=self.pt_mono, command=self._update_print_test_summary
+        ).grid(row=1, column=6, sticky="w", pady=(6, 2))
+
+        self.pt_quiet = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            g, text="Quiet mode", variable=self.pt_quiet, command=self._update_print_test_summary
+        ).grid(row=1, column=7, sticky="w", pady=(6, 2))
+
+        # Summary + Action buttons
+        self.pt_summary = tk.StringVar(value="")
+        ttk.Label(f, textvariable=self.pt_summary).pack(anchor="w", pady=(2, 6))
+
+        act_row = ttk.Frame(f)
+        act_row.pack(fill="x")
+        ttk.Button(
+            act_row, text="Print Image Test", command=lambda: self.run_image_print_test(save_only=False)
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            act_row, text="Save ESC/P-2 (.prn)…", command=lambda: self.run_image_print_test(save_only=True)
+        ).pack(side="left")
+
+        self._update_print_test_summary()
+
+    def _on_borderless_toggled(self):
+        if self.pt_borderless.get() and self.pt_scale.get() == "fit":
+            self.pt_scale.set("fill")
+        self._update_print_test_summary()
+
+    def _pick_print_image(self):
+        path = filedialog.askopenfilename(
+            title="Select Image to Print",
+            filetypes=[
+                ("Images", "*.png *.jpg *.jpeg *.webp *.bmp *.ppm *.tif *.tiff *.gif"),
+                ("All files", "*.*"),
+            ],
+        )
+        if path:
+            self.pt_image_path.set(path)
+            self.pt_image_lbl.configure(text=Path(path).name)
+            self.pt_source.set("custom")
+            self._update_print_test_summary()
+
+    def _collect_print_settings(self) -> er.PrintJobSettings:
+        return er.PrintJobSettings(
+            quality=self.pt_quality.get(),
+            paper=self.pt_paper.get(),
+            media=self.pt_media.get(),
+            borderless=self.pt_borderless.get(),
+            bleed=self.pt_bleed.get(),
+            monochrome=self.pt_mono.get(),
+            direction=self.pt_dir.get(),
+            quiet=self.pt_quiet.get(),
+            scale=self.pt_scale.get(),
+        )
+
+    def _update_print_test_summary(self):
+        s = self._collect_print_settings()
+        w_px, h_px = er.compute_target_size(s)
+        q = er.QUALITIES[s.quality]
+        p = er.PAPER_SIZES[s.paper]
+        mode_str = f"Borderless ({er.BLEED_EXPANSIONS[s.bleed]['label']})" if s.borderless else f"Margin {int(s.margin_mm)}mm"
+        color_str = "Mono (K)" if s.monochrome else "CMYK 2-bit VSD"
+        self.pt_summary.set(
+            f"Output: {w_px}x{h_px} px @ {q['h_dpi']}x{q['v_dpi']} DPI | {p['label']} | {mode_str} | {color_str}"
+        )
+
+    def run_image_print_test(self, save_only: bool = False):
+        src_kind = self.pt_source.get()
+        img_path = self.pt_image_path.get().strip()
+        if src_kind == "custom" and not img_path:
+            messagebox.showinfo("No Image Selected", "Click 'Choose Image…' first, or select a built-in test chart.")
+            return
+
+        out_path = None
+        if save_only:
+            out_path = filedialog.asksaveasfilename(
+                defaultextension=".prn",
+                initialfile=f"epson-{src_kind}-{self.pt_quality.get()}.prn",
+            )
+            if not out_path:
+                return
+            ip, usb = None, False
+        else:
+            try:
+                _model, ip, usb = self.target()
+            except ValueError as e:
+                messagebox.showinfo("Epson Printer Doctor", str(e))
+                return
+
+        settings = self._collect_print_settings()
+        dry = self.dry_run.get()
+        pref = self.print_proto.get()
+        job_label = f"Image Test ({Path(img_path).name})" if src_kind == "custom" else er.TEST_CHARTS[src_kind]
+
+        def work():
+            w_px, h_px = er.compute_target_size(settings)
+            if src_kind == "custom":
+                img = er.load_image_file(img_path)
+                escp2 = er.encode_image(img, settings, already_resampled=False)
+            else:
+                img = er.generate_test_chart(src_kind, w_px, h_px)
+                escp2 = er.encode_image(img, settings, already_resampled=True)
+            summary = er.describe_settings(settings, len(escp2))
+            if save_only and out_path:
+                Path(out_path).write_bytes(escp2)
+                msg = f"Saved {job_label} ESC/P-2 stream to {out_path} ({summary})."
+                self.ui(self.log, msg)
+                self.ui(messagebox.showinfo, "Saved ESC/P-2 Stream", msg)
+                return
+            if dry:
+                msg = f"Dry run: {job_label} encoded cleanly ({summary})."
+                self.ui(self.log, msg)
+                self.ui(messagebox.showinfo, job_label, msg)
+                return
+            sent = pm.send_print_bytes(escp2, ip=ip, usb=usb, job_name=job_label, preference=pref)
+            msg = f"{job_label} sent ({sent}).\n\nSettings: {summary}"
+            self.ui(self.log, msg.replace("\n\n", " — "))
+            self.ui(messagebox.showinfo, job_label, msg)
+
+        self.run_bg(f"Rasterizing {job_label}", work)
 
     def _build_cleaning_tab(self, tabs):
         f = ttk.Frame(tabs, padding=8)

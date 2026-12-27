@@ -19,6 +19,7 @@ class DesktopParityTests(unittest.TestCase):
     def test_python_sources_compile_cleanly(self):
         for fname in (
             "printer_maintenance.py",
+            "escp2_raster.py",
             "printer_core.py",
             "epson_mac.py",
             "epson_gui.py",
@@ -116,6 +117,83 @@ class DesktopParityTests(unittest.TestCase):
             s.sendall(payload)
         t.join(timeout=3)
         self.assertEqual(bytes(received), payload)
+
+    def test_escp2_raster_rle_borderless_quality_and_charts(self):
+        import tempfile
+        import escp2_raster as er
+
+        # 1. RLE round-trip
+        sample = bytes([0x00] * 50 + [(i * 17) & 0xFF for i in range(40)] + [0xAA] * 170 + list(range(140)))
+        enc = er.rle_encode(sample)
+        self.assertLess(len(enc), len(sample))
+        self.assertEqual(er.rle_decode(enc), sample)
+
+        # 2. Borderless 4x6 Glossy Best Photo matches Android protocol bytes
+        s_borderless = er.PrintJobSettings(
+            quality="best", paper="4x6", media="glossy",
+            borderless=True, bleed="standard", monochrome=False,
+            direction="unidi", quiet=True, scale="fill",
+        )
+        chart = er.generate_test_chart("borderless", 96, 128)
+        b_bytes = er.encode_image(chart, s_borderless)
+        b_hex = b_bytes.hex(" ").upper()
+        self.assertIn("4D 49 04 00 00 01 02 0A", b_hex)  # MI Glossy 4x6
+        self.assertIn("55 53 03 00 00 00 02", b_hex)     # US 00 02 Borderless
+        self.assertIn("55 53 03 00 00 05 01", b_hex)     # US 05 01 Quiet
+        self.assertIn("46 50 03 00 00 B0 FF", b_hex)     # FP 0xFFB0 Borderless
+        self.assertIn("1B 55 01", b_hex)                 # ESC U 01 Uni-di
+        self.assertIn("1B 28 4B 02 00 00 02", b_hex)     # ESC ( K Color
+        self.assertIn("1B 28 44 04 00 40 38 28 14", b_hex)  # 720x360
+        self.assertIn("1B 28 6D 01 00 13", b_hex)        # super fine
+        self.assertIn("1B 28 65 02 00 00 13", b_hex)     # VSD3
+        for ch in ("00", "01", "02", "04"):
+            self.assertIn(f"1B 69 {ch} 01 02", b_hex)
+
+        # 3. Standard Draft Monochrome A4
+        s_mono = er.PrintJobSettings(
+            quality="draft", paper="a4", media="plain",
+            borderless=False, monochrome=True, direction="bidi", quiet=False,
+        )
+        cmyk = er.generate_test_chart("cmyk", 80, 100)
+        m_hex = er.encode_image(cmyk, s_mono).hex(" ").upper()
+        self.assertIn("55 53 03 00 00 00 00", m_hex)     # US 00 00 Standard margin
+        self.assertIn("55 53 03 00 00 04 00", m_hex)     # US 04 00 Economy fast
+        self.assertIn("46 50 03 00 00 00 00", m_hex)     # FP 0x0000 Standard
+        self.assertIn("1B 28 4B 02 00 00 01", m_hex)     # ESC ( K Mono
+        self.assertIn("1B 28 44 04 00 40 38 78 28", m_hex)  # 360x120
+        self.assertIn("1B 69 00 01 02", m_hex)           # Black only
+        self.assertNotIn("1B 69 02 01 02", m_hex)
+
+        # 4. Banding chart + CLI dry-run + custom PPM image loading
+        banding = er.generate_test_chart("banding", 120, 160)
+        self.assertEqual(len(banding.rgb), 120 * 160 * 3)
+
+        proc = subprocess.run(
+            [
+                sys.executable, str(ROOT / "epson_mac.py"),
+                "print-test", "borderless",
+                "--quality", "draft", "--paper", "4x6", "--media", "glossy",
+                "--borderless", "--bleed", "max", "--quiet", "--dry-run",
+            ],
+            capture_output=True, text=True, cwd=ROOT, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("Borderless (Max (5.0 mm))", proc.stdout)
+        self.assertIn("ESC/P-2", proc.stdout)
+
+        with tempfile.TemporaryDirectory() as td:
+            ppm = Path(td) / "sample.ppm"
+            ppm.write_bytes(b"P6\n4 4\n255\n" + bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0] * 4))
+            proc2 = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "epson_mac.py"),
+                    "print-image", str(ppm),
+                    "--quality", "draft", "--paper", "4x6", "--borderless", "--dry-run",
+                ],
+                capture_output=True, text=True, cwd=ROOT, timeout=20,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr + proc2.stdout)
+            self.assertIn("sample.ppm", proc2.stdout)
 
 
 if __name__ == "__main__":

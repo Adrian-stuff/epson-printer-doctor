@@ -12,6 +12,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
 import com.epsonprinterdoctor.protocol.AndroidUsbTransport
@@ -22,6 +23,14 @@ import com.epsonprinterdoctor.ui.PrinterDoctorViewModel
 class MainActivity : ComponentActivity() {
 
     private val viewModel: PrinterDoctorViewModel by viewModels()
+
+    private val imagePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.loadCustomImage(uri)
+        }
+    }
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -72,6 +81,7 @@ class MainActivity : ComponentActivity() {
                 DoctorApp(
                     viewModel = viewModel,
                     onRequestUsbPermission = ::requestUsbPermission,
+                    onPickImage = { imagePickerLauncher.launch("image/*") },
                     onShareText = ::shareText
                 )
             }

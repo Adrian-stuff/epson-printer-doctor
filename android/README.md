@@ -14,8 +14,9 @@ Native Kotlin + Jetpack Compose Android port of **Epson Printer Doctor** for dia
 - **Full Model Database**
   - Bundles all **294 model entries** (100 primary models + regional aliases, including L1110, L1210, L3110, L3150, L3210, L3250, L3251, L3260, L4150, L5190, L5290, ET-series, XP-series) generated directly from `epson_print_conf.py`, `extra_models.py`, and `data/fatal_codes.json`.
 - **Diagnostics, Maintenance & Debugging UI**
-  - **Overview**: Live 3s status monitor toggle, live printer status, current error & warnings, firmware version, serial number, printhead ID, power-off timer, cartridges, paper jam / tray / maintenance box details, CMYK ink bars, waste ink pad bars (orange ≥85%, red ≥100%), Device Identity & Wi-Fi SNMP MIB info, and Share/Export Report.
-  - **Clean & Test**:
+  - **Status**: Live 3s status monitor toggle, live printer status, current error & warnings, firmware version, serial number, printhead ID, power-off timer, cartridges, paper jam / tray / maintenance box details, CMYK ink bars, waste ink pad bars (orange ≥85%, red ≥100%), Device Identity & Wi-Fi SNMP MIB info, and Share/Export Report.
+  - **Print (Image & Borderless Test)**: Live page preview, built-in diagnostic charts (**CMYK Gradients**, **Borderless Calibration Frame**, **Banding & Alignment Grid**) or **Pick Photo / Image** from the phone, 4 quality levels (**Draft** `360×120` → **Best Photo** `720×360` VSD), **Borderless** printing (`US 00 02` + `FP 0xFFB0` + bleed expansion `1.5/3.0/5.0 mm`), image scaling (`Fit`/`Fill`/`Stretch`), 6 paper sizes (`A4`, `Letter`, `4×6`, `5×7`, `A5`, `Legal`), media types (`Plain`/`Matte`/`Glossy`), print direction (`Auto`/`Bi-di`/`Uni-di`), Monochrome mode, and Quiet mode.
+  - **Clean**:
     - Per-model service-mode cleaning levels (**Gentle**, **Normal**, **Medium**, **Strong** / **BLK**, **YMC**, **ALL**) for 289 models
     - Universal ESC/P-2 **Head Cleaning** (All / Black / Color) & **Power Cleaning** (All / Black / Color) over USB OTG or Wi-Fi (LPR:515 → RAW:9100)
     - **Ink Flush / Initial Ink Charge** (with safety confirmation)

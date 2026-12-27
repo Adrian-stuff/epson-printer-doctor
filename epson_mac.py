@@ -15,6 +15,8 @@ auto-detects the printer on Wi-Fi or USB, and wraps diagnostics & maintenance:
     epson-debug ink-flush [opts]             initial ink charge / deep ink flush (asks YES first)
     epson-debug nozzle-check [--alt] [opts]  print nozzle check pattern (Wi-Fi or USB)
     epson-debug color-test [opts]            print CMYK color & VSD droplet test pattern
+    epson-debug print-test [CHART] [p-opts]  print diagnostic chart (cmyk|borderless|banding)
+    epson-debug print-image PATH [p-opts]    print custom image with quality/borderless options
     epson-debug eject    [opts]              feed / eject current sheet
     epson-debug reset-waste [opts]           reset waste ink counters (asks YES first, writes EEPROM)
     epson-debug temp-reset  [opts]           temporary waste reset (no EEPROM key needed)
@@ -306,6 +308,61 @@ def _group_index_from_name(name: str):
     return {"all": 0, "black": 1, "k": 1, "color": 2, "cmy": 2}.get(name.lower())
 
 
+def _parse_print_job_args(argv):
+    """Parse print-test / print-image flags and transport options."""
+    import escp2_raster as er
+
+    settings = er.PrintJobSettings()
+    ip = None
+    usb = False
+    print_proto = "auto"
+    dry_run = False
+    out_file = None
+    pos = []
+    it = iter(argv)
+    for a in it:
+        if a in ("-m", "--model"):
+            next(it, None)  # accepted for CLI consistency
+        elif a in ("-a", "--address"):
+            ip = next(it, None)
+        elif a == "--usb":
+            usb = True
+        elif a == "--interface":
+            next(it, None)
+        elif a == "--print-proto":
+            print_proto = next(it, "auto")
+        elif a == "--dry-run":
+            dry_run = True
+        elif a in ("-q", "--quality"):
+            settings.quality = (next(it, "normal") or "normal").lower()
+        elif a in ("-p", "--paper"):
+            settings.paper = (next(it, "a4") or "a4").lower()
+        elif a == "--media":
+            settings.media = (next(it, "plain") or "plain").lower()
+        elif a == "--borderless":
+            settings.borderless = True
+        elif a == "--bleed":
+            settings.bleed = (next(it, "standard") or "standard").lower()
+        elif a in ("--mono", "--monochrome"):
+            settings.monochrome = True
+        elif a == "--direction":
+            settings.direction = (next(it, "auto") or "auto").lower()
+        elif a == "--quiet":
+            settings.quiet = True
+        elif a == "--scale":
+            settings.scale = (next(it, "fit") or "fit").lower()
+        elif a == "--margin":
+            settings.margin_mm = float(next(it, "6.0"))
+        elif a in ("-o", "--output"):
+            out_file = next(it, None)
+        else:
+            pos.append(a)
+    if settings.borderless and "--scale" not in argv:
+        settings.scale = "fill"
+    settings.validate()
+    return settings, ip, usb, print_proto, dry_run, out_file, pos
+
+
 def main():
     os.chdir(HERE)
     sys.path.insert(0, str(HERE))
@@ -335,6 +392,61 @@ def main():
         if len(hits) > 100:
             print(f"... ({len(hits) - 100} more; narrow your search query)")
         return 0
+
+    if cmd in ("print-test", "print-image"):
+        import escp2_raster as er
+        try:
+            settings, ip, usb, print_proto, dry_run, out_file, pos = _parse_print_job_args(argv)
+        except ValueError as exc:
+            print(f"Error: {exc}")
+            return 2
+
+        w_px, h_px = er.compute_target_size(settings)
+        if cmd == "print-test":
+            chart = pos[0].lower() if pos else "cmyk"
+            if chart not in er.TEST_CHARTS:
+                print(f"Unknown test chart '{chart}'. Choose: {', '.join(er.TEST_CHARTS)}")
+                return 2
+            job_label = er.TEST_CHARTS[chart]
+            print(f"Generating '{chart}' chart ({w_px}x{h_px} px)...", flush=True)
+            img = er.generate_test_chart(chart, w_px, h_px)
+            escp2 = er.encode_image(img, settings, already_resampled=True)
+        else:
+            if not pos:
+                print("Usage: epson-debug print-image IMAGE_PATH [--quality draft|normal|high|best] "
+                      "[--paper a4|letter|4x6|5x7|a5|legal] [--media plain|matte|glossy] "
+                      "[--borderless] [--bleed min|standard|max] [--mono] [--direction auto|bidi|unidi] "
+                      "[--quiet] [--scale fit|fill|stretch] [-o dump.prn] [--dry-run]")
+                return 2
+            img_path = Path(pos[0])
+            job_label = f"Image Test ({img_path.name})"
+            try:
+                img = er.load_image_file(img_path)
+            except Exception as exc:
+                print(f"Error loading image: {exc}")
+                return 1
+            print(f"Rasterizing {img_path.name} ({img.width}x{img.height} -> {w_px}x{h_px} px)...", flush=True)
+            escp2 = er.encode_image(img, settings, already_resampled=False)
+
+        summary = er.describe_settings(settings, len(escp2))
+        if out_file:
+            Path(out_file).write_bytes(escp2)
+            print(f"Saved ESC/P-2 stream to {out_file} ({summary}).")
+        if dry_run:
+            print(f"Dry run: {job_label} encoded cleanly ({summary}).")
+            return 0
+        if not ip and not usb:
+            ensure_pickle()
+            _, ip, usb = autodetect(None, ip, usb)
+        try:
+            sent = pm.send_print_bytes(
+                escp2, ip=ip, usb=usb, job_name=job_label, preference=print_proto
+            )
+            print(f"{job_label} sent ({sent}).\nSettings: {summary}")
+            return 0
+        except Exception as exc:
+            print(f"{job_label} failed: {exc}")
+            return 1
 
     ensure_pickle()
 
