@@ -200,8 +200,9 @@ def color_test_pattern_bytes() -> bytes:
 
 def send_via_lpr(host: str, data: bytes, job_name: str = "EpsonDoctor", timeout: float = 10.0) -> None:
     """Minimal RFC 1179 LPR client (queue 'lp', TCP port 515)."""
-    with socket.create_connection((host, 515), timeout=timeout) as sock:
-        sock.settimeout(timeout)
+    io_timeout = max(timeout, 60.0) if len(data) > 65536 else timeout
+    with socket.create_connection((host, 515), timeout=min(io_timeout, 15.0)) as sock:
+        sock.settimeout(io_timeout)
 
         def expect_ack(step: str) -> None:
             ack = sock.recv(1)
@@ -229,8 +230,9 @@ def send_via_lpr(host: str, data: bytes, job_name: str = "EpsonDoctor", timeout:
 
 def send_via_raw9100(host: str, data: bytes, timeout: float = 10.0) -> None:
     """Send raw ESC/P-2 bytes to TCP port 9100 (AppSocket/JetDirect)."""
-    with socket.create_connection((host, 9100), timeout=timeout) as sock:
-        sock.settimeout(timeout)
+    io_timeout = max(timeout, 60.0) if len(data) > 65536 else timeout
+    with socket.create_connection((host, 9100), timeout=min(io_timeout, 15.0)) as sock:
+        sock.settimeout(io_timeout)
         sock.sendall(data)
 
 
@@ -266,6 +268,7 @@ def send_over_usb_printer(data: bytes, timeout_ms: int = 10000) -> str:
     candidates.sort(key=lambda item: (item[0], item[1]))
 
     _, iface_num, intf, ep_out = candidates[0]
+    effective_timeout = max(timeout_ms, 30000) if len(data) > 65536 else timeout_ms
     detached = False
     try:
         try:
@@ -278,7 +281,7 @@ def send_over_usb_printer(data: bytes, timeout_ms: int = 10000) -> str:
         try:
             chunk_size = 4096
             for offset in range(0, len(data), chunk_size):
-                ep_out.write(data[offset : offset + chunk_size], timeout=timeout_ms)
+                ep_out.write(data[offset : offset + chunk_size], timeout=effective_timeout)
         finally:
             usb.util.release_interface(dev, iface_num)
     finally:

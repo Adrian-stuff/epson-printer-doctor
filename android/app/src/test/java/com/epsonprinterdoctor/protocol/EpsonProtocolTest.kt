@@ -740,4 +740,48 @@ class EpsonProtocolTest {
         )
         assertTrue(bandingBytes.size > 500)
     }
+
+    @Test
+    fun bestPhotoA4BorderlessStreamsWithoutOom() {
+        // Reproduces the exact Best Photo (720x360) A4 Borderless case (~6240x4380 = 27.3M pixels)
+        // that previously OOM'd Android when allocating 4x full-page FloatArrays (~450 MB).
+        val settings = PrintJobSettings(
+            quality = PrintQuality.BEST,
+            paperSize = PaperSize.A4,
+            mediaType = MediaType.GLOSSY,
+            borderless = true,
+            borderlessExpansion = BorderlessExpansion.MAX,
+            monochrome = false,
+            direction = PrintDirection.UNIDIRECTIONAL,
+            scaleMode = ImageScaleMode.STRETCH
+        )
+        val (targetW, targetH) = Escp2RasterEncoder.computeTargetSize(settings)
+        assertTrue("Expected >6000px wide for A4 Best Photo Borderless", targetW >= 6000)
+        assertTrue("Expected >4200px tall for A4 Best Photo Borderless", targetH >= 4200)
+
+        val src = TestChartGenerator.generate(TestChartKind.CMYK_GRADIENT, 1130, 1600)
+        val tmpFile = File.createTempFile("epson_best_photo_test", ".prn")
+        val progressEvents = mutableListOf<Int>()
+        try {
+            java.io.BufferedOutputStream(java.io.FileOutputStream(tmpFile), 65536).use { out ->
+                Escp2RasterEncoder.encodeImageToStream(
+                    source = src,
+                    settings = settings,
+                    out = out,
+                    alreadyResampled = false,
+                    onProgress = { progressEvents.add(it) }
+                )
+            }
+            assertTrue("Expected non-trivial ESC/P-2 output file", tmpFile.length() > 100_000L)
+            assertTrue("Expected progress updates reaching 100%", progressEvents.lastOrNull() == 100)
+            // Verify header contains borderless FP 0xFFB0 & 720x360 ESC ( D
+            val head = ByteArray(256)
+            java.io.FileInputStream(tmpFile).use { it.read(head) }
+            val headHex = EpsonCtrl.toHex(head)
+            assertTrue(headHex.contains("46 50 03 00 00 B0 FF"))
+            assertTrue(headHex.contains("1B 28 44 04 00 40 38 28 14"))
+        } finally {
+            tmpFile.delete()
+        }
+    }
 }

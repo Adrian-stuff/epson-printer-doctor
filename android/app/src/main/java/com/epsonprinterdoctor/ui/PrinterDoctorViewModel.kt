@@ -37,6 +37,7 @@ import com.epsonprinterdoctor.protocol.SnmpEpsonTransport
 import com.epsonprinterdoctor.protocol.TestChartGenerator
 import com.epsonprinterdoctor.protocol.TestChartKind
 import com.epsonprinterdoctor.protocol.UsbD4EpsonTransport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -47,6 +48,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
@@ -561,10 +565,10 @@ class PrinterDoctorViewModel(application: Application) : AndroidViewModel(applic
                         "Unsupported or unreadable image format."
                     }
 
-                    // Downsample very large photos to <= 2048px on longest edge to keep memory smooth
+                    // Downsample very large photos to <= 1600px on longest edge to keep memory low
                     var sample = 1
                     val maxEdge = max(bounds.outWidth, bounds.outHeight)
-                    while (maxEdge / sample > 2048) {
+                    while (maxEdge / sample > 1600) {
                         sample *= 2
                     }
 
@@ -600,9 +604,11 @@ class PrinterDoctorViewModel(application: Application) : AndroidViewModel(applic
                 }
                 appendLog("Loaded custom image '$displayName' (${rgb.width}×${rgb.height} px).")
                 refreshPrintPreview()
-            } catch (e: Exception) {
-                appendLog("Image load error: ${e.message}")
-                showDialog("Image Load Failed", e.message ?: "Unable to read image")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                appendLog("Image load error: ${t.message ?: t.javaClass.simpleName}")
+                showDialog("Image Load Failed", t.message ?: "Unable to read image (${t.javaClass.simpleName})")
             } finally {
                 setBusy(false)
             }
@@ -687,19 +693,44 @@ class PrinterDoctorViewModel(application: Application) : AndroidViewModel(applic
 
         viewModelScope.launch {
             setBusy(true, "Rasterizing ${settings.quality.label}…")
+            val tmpFile = File(getApplication<Application>().cacheDir, "epson_print_job.prn")
             try {
                 val (targetW, targetH) = Escp2RasterEncoder.computeTargetSize(settings)
-                val escp2Bytes = withContext(Dispatchers.Default) {
+                val encodedSizeBytes = withContext(Dispatchers.Default) {
+                    // Cap generated chart canvas to <= 1600px on longest edge (~7 MB max) so
+                    // Best Photo (720x360) never allocates a 100 MB IntArray; the streaming
+                    // encoder samples directly to full targetW x targetH print resolution.
                     val src = if (chart == TestChartKind.CUSTOM_IMAGE) {
                         customImg!!
                     } else {
-                        TestChartGenerator.generate(chart, targetW, targetH)
+                        val aspect = settings.paperSize.heightMm / settings.paperSize.widthMm
+                        val chartH = minOf(targetH, 1600).coerceAtLeast(320)
+                        val chartW = (chartH / aspect).roundToInt().coerceIn(240, minOf(targetW, 1600))
+                        TestChartGenerator.generate(chart, chartW, chartH)
                     }
-                    Escp2RasterEncoder.encodeImage(
-                        source = src,
-                        settings = settings,
-                        alreadyResampled = (chart != TestChartKind.CUSTOM_IMAGE)
-                    )
+                    val encodeSettings = if (chart == TestChartKind.CUSTOM_IMAGE) {
+                        settings
+                    } else {
+                        settings.copy(scaleMode = ImageScaleMode.STRETCH)
+                    }
+                    BufferedOutputStream(FileOutputStream(tmpFile), 65536).use { out ->
+                        Escp2RasterEncoder.encodeImageToStream(
+                            source = src,
+                            settings = encodeSettings,
+                            out = out,
+                            alreadyResampled = false,
+                            onProgress = { pct ->
+                                _uiState.update { it.copy(busyLabel = "Rasterizing ${settings.quality.label}… $pct%") }
+                            }
+                        )
+                    }
+                    tmpFile.length()
+                }
+
+                val sizeLabel = if (encodedSizeBytes >= 1024 * 1024) {
+                    "%.1f MB".format(encodedSizeBytes / (1024.0 * 1024.0))
+                } else {
+                    "${encodedSizeBytes / 1024} KB"
                 }
 
                 val summary = buildString {
@@ -711,26 +742,78 @@ class PrinterDoctorViewModel(application: Application) : AndroidViewModel(applic
                     }
                     if (settings.monochrome) append(", Monochrome")
                     if (settings.quietMode) append(", Quiet")
-                    append(" • ${targetW}×${targetH}px • ${escp2Bytes.size / 1024} KB ESC/P-2")
+                    append(" • ${targetW}×${targetH}px • $sizeLabel ESC/P-2")
                 }
 
                 val msg = if (state.dryRun) {
                     "Dry run: $jobLabel encoded cleanly ($summary)."
                 } else {
-                    setBusy(true, "Sending ${escp2Bytes.size / 1024} KB to printer…")
+                    setBusy(true, "Sending $sizeLabel to printer…")
+                    var lastSendPct = -1
                     val sent = withContext(Dispatchers.IO) {
-                        sendPrintBytes(state, escp2Bytes, jobLabel)
+                        sendPrintFile(state, tmpFile, jobLabel) { sentBytes, totalBytes ->
+                            if (totalBytes > 0) {
+                                val pct = ((sentBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                if (pct - lastSendPct >= 5 || pct == 100) {
+                                    lastSendPct = pct
+                                    _uiState.update { it.copy(busyLabel = "Sending $sizeLabel… $pct%") }
+                                }
+                            }
+                        }
                     }
                     "$jobLabel sent ($sent).\n\nSettings: $summary"
                 }
                 appendLog(msg.replace("\n\n", " — "))
                 showDialog(jobLabel, msg)
-            } catch (e: Exception) {
-                appendLog("$jobLabel error: ${e.message}")
-                showDialog("$jobLabel Failed", e.message ?: "Raster or transport error")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                appendLog("$jobLabel error: ${t.message ?: t.javaClass.simpleName}")
+                showDialog("$jobLabel Failed", t.message ?: "Raster or transport error (${t.javaClass.simpleName})")
             } finally {
+                try {
+                    if (tmpFile.exists()) tmpFile.delete()
+                } catch (_: Exception) {
+                }
                 setBusy(false)
             }
+        }
+    }
+
+    private fun sendPrintFile(
+        state: DoctorUiState,
+        file: File,
+        jobName: String,
+        onProgress: ((Long, Long) -> Unit)? = null
+    ): String {
+        val traceFn: ((String) -> Unit)? = if (state.verboseTrace) {
+            { line -> appendLog(line) }
+        } else null
+
+        return if (state.connectionMode == ConnectionMode.USB) {
+            val mgr = usbManager ?: throw IllegalStateException("Android UsbManager unavailable")
+            val dev = resolveUsbDevice(state)
+                ?: throw IllegalStateException("No Epson USB printer connected")
+            PrintJobSender.sendFileOverUsb(
+                usbManager = mgr,
+                device = dev,
+                file = file,
+                pinnedInterfaceId = state.pinnedUsbInterface,
+                onProgress = onProgress,
+                trace = traceFn
+            )
+        } else {
+            val ip = state.ipAddress.trim()
+            require(ip.isNotEmpty()) { "Enter the printer IP address first." }
+            PrintJobSender.sendFileOverWifi(
+                host = ip,
+                file = file,
+                jobName = jobName,
+                preference = state.printTransportPref,
+                wifiNetwork = discovery.findActiveWifiNetwork(),
+                onProgress = onProgress,
+                trace = traceFn
+            )
         }
     }
 

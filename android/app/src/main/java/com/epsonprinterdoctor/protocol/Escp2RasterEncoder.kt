@@ -1,6 +1,7 @@
 package com.epsonprinterdoctor.protocol
 
 import java.io.ByteArrayOutputStream
+import java.io.OutputStream
 import java.time.LocalDateTime
 import kotlin.math.max
 import kotlin.math.min
@@ -239,7 +240,8 @@ object Escp2RasterEncoder {
     }
 
     /**
-     * Encode [source] into a complete, ready-to-print ESC/P-2 byte stream using [settings].
+     * Encode [source] into a complete, ready-to-print ESC/P-2 byte array using [settings].
+     * Delegates to [encodeImageToStream] (streaming band-by-band with <1 MB working memory).
      */
     fun encodeImage(
         source: RgbImage,
@@ -247,6 +249,31 @@ object Escp2RasterEncoder {
         now: LocalDateTime = LocalDateTime.now(),
         alreadyResampled: Boolean = false
     ): ByteArray {
+        val out = ByteArrayOutputStream(65536)
+        encodeImageToStream(
+            source = source,
+            settings = settings,
+            out = out,
+            now = now,
+            alreadyResampled = alreadyResampled
+        )
+        return out.toByteArray()
+    }
+
+    /**
+     * Stream-encode [source] directly into [out] band-by-band (48 rows at a time).
+     *
+     * Peak working memory is ~500 KB even for A4/Legal Best Photo (720×360 DPI, 25M+ pixels),
+     * avoiding full-page ARGB/FloatArray allocations that previously caused OutOfMemoryError on Android.
+     */
+    fun encodeImageToStream(
+        source: RgbImage,
+        settings: PrintJobSettings,
+        out: OutputStream,
+        now: LocalDateTime = LocalDateTime.now(),
+        alreadyResampled: Boolean = false,
+        onProgress: ((percent: Int) -> Unit)? = null
+    ) {
         val hDpi = settings.quality.hDpi
         val vDpi = settings.quality.vDpi
         val pUnit = BASE_UNIT / vDpi // Page & Vertical unit divisor (1440 / vDpi)
@@ -254,13 +281,59 @@ object Escp2RasterEncoder {
         val hUnit = BASE_UNIT / hDpi
 
         val (targetW, targetH) = computeTargetSize(settings)
-        val canvas = if (alreadyResampled && source.width == targetW && source.height == targetH) {
-            source
-        } else {
-            resampleToCanvas(source, targetW, targetH, hDpi, vDpi, settings.scaleMode)
-        }
 
-        val out = ByteArrayOutputStream(65536)
+        // Compute direct source -> target mapping without allocating a full targetW x targetH RgbImage
+        val directCopy = alreadyResampled && source.width == targetW && source.height == targetH
+        val dstW: Int
+        val dstH: Int
+        var cropX = 0.0
+        var cropY = 0.0
+        var cropW = source.width.toDouble()
+        var cropH = source.height.toDouble()
+
+        if (directCopy) {
+            dstW = targetW
+            dstH = targetH
+        } else {
+            val canvasWIn = targetW.toDouble() / hDpi
+            val canvasHIn = targetH.toDouble() / vDpi
+            val srcAspect = source.width.toDouble() / source.height.toDouble()
+            val canvasAspect = canvasWIn / canvasHIn
+            when (settings.scaleMode) {
+                ImageScaleMode.STRETCH -> {
+                    dstW = targetW
+                    dstH = targetH
+                }
+                ImageScaleMode.FIT -> {
+                    if (srcAspect >= canvasAspect) {
+                        dstW = targetW
+                        dstH = ((canvasWIn / srcAspect) * vDpi).roundToInt().coerceIn(1, targetH)
+                    } else {
+                        dstH = targetH
+                        dstW = ((canvasHIn * srcAspect) * hDpi).roundToInt().coerceIn(1, targetW)
+                    }
+                }
+                ImageScaleMode.FILL -> {
+                    dstW = targetW
+                    dstH = targetH
+                    if (srcAspect > canvasAspect) {
+                        cropW = source.height.toDouble() * canvasAspect
+                        cropX = (source.width - cropW) / 2.0
+                    } else {
+                        cropH = source.width.toDouble() / canvasAspect
+                        cropY = (source.height - cropH) / 2.0
+                    }
+                }
+            }
+        }
+        val offX = (targetW - dstW) / 2
+        val offY = (targetH - dstH) / 2
+
+        // Precompute horizontal source lookup table (~24 KB max)
+        val sxTable = IntArray(dstW) { dx ->
+            if (directCopy) dx
+            else (cropX + (dx + 0.5) * cropW / dstW).toInt().coerceIn(0, source.width - 1)
+        }
 
         // 1. Remote Mode Job Setup (TI, JS, PM, DP, SN, MI, US, FP, PP)
         out.write(Escp2Commands.EXIT_PACKET_MODE)
@@ -314,9 +387,7 @@ object Escp2RasterEncoder {
         out.write(Escp2Commands.EXIT_REMOTE_MODE)
 
         // 2. ESC/P-2 Graphics Setup
-        // ESC ( G: Select graphics mode
         out.write(byteArrayOf(0x1B, '('.code.toByte(), 'G'.code.toByte(), 0x01, 0x00, 0x01))
-        // ESC ( U: Extended units (P, V, H, BASE_UNIT LE16)
         out.write(
             byteArrayOf(
                 0x1B, '('.code.toByte(), 'U'.code.toByte(), 0x05, 0x00,
@@ -324,12 +395,9 @@ object Escp2RasterEncoder {
                 (BASE_UNIT and 0xFF).toByte(), ((BASE_UNIT ushr 8) and 0xFF).toByte()
             )
         )
-        // ESC U: Print direction (0=Bi-di, 1=Uni-di, 2=Auto)
         out.write(byteArrayOf(0x1B, 'U'.code.toByte(), settings.direction.escUByte.toByte()))
-        // ESC ( i: MicroWeave off (printer handles weave internally)
         out.write(byteArrayOf(0x1B, '('.code.toByte(), 'i'.code.toByte(), 0x01, 0x00, 0x00))
 
-        // Page dimensions in P units (1 P unit = pUnit/1440 inch = 1/vDpi inch)
         val pageWidthP = ((settings.paperSize.widthMm / 25.4) * vDpi).roundToInt()
         val pageHeightP = ((settings.paperSize.heightMm / 25.4) * vDpi).roundToInt()
         val bleedP = if (settings.borderless) {
@@ -371,90 +439,237 @@ object Escp2RasterEncoder {
                 vDiv.toByte(), hDiv.toByte()
             )
         )
-
-        // ESC ( m: Print method ID
         out.write(byteArrayOf(0x1B, '('.code.toByte(), 'm'.code.toByte(), 0x01, 0x00, settings.quality.methodId.toByte()))
-        // ESC ( e: Dot size selection (VSD)
         out.write(byteArrayOf(0x1B, '('.code.toByte(), 'e'.code.toByte(), 0x02, 0x00, 0x00, settings.quality.dotSizeId.toByte()))
 
-        // 3. Separate & Dither into 2-bit CMYK planes (or K-only for monochrome)
-        val channels = if (settings.monochrome) {
-            listOf(CH_BLACK to ditherMonochrome2Bit(canvas))
+        // 3. Streaming Band-by-Band 2-bit Floyd-Steinberg Dithering + PackBits RLE
+        val channelCodes = if (settings.monochrome) {
+            intArrayOf(CH_BLACK)
         } else {
-            val (cPlane, mPlane, yPlane, kPlane) = ditherCmyk2Bit(canvas)
-            listOf(
-                CH_BLACK to kPlane,
-                CH_CYAN to cPlane,
-                CH_MAGENTA to mPlane,
-                CH_YELLOW to yPlane
-            )
+            intArrayOf(CH_BLACK, CH_CYAN, CH_MAGENTA, CH_YELLOW)
         }
+        val numCh = channelCodes.size
+        val bytesPerRow = (targetW + 3) / 4
+        val bandBufs = Array(numCh) { ByteArray(BAND_HEIGHT * bytesPerRow) }
+        val errCur = Array(numCh) { FloatArray(targetW) }
+        val errNext = Array(numCh) { FloatArray(targetW) }
+        val bandHasInk = BooleanArray(numCh)
 
-        val bytesPerRow = (canvas.width + 3) / 4 // 2 bits/pixel -> 4 pixels/byte
+        val srcArgb = source.argb
+        val srcW = source.width
+        val srcH = source.height
+        val mono = settings.monochrome
         var pendingAdvanceY = marginP
+        var lastReportedPct = -1
 
-        // 4. Emit RLE-compressed raster bands via ESC ( v, ESC ( $, and ESC i
-        var y = 0
-        while (y < canvas.height) {
-            val bandH = min(BAND_HEIGHT, canvas.height - y)
-            var bandHasInk = false
+        val escV = byteArrayOf(0x1B, '('.code.toByte(), 'v'.code.toByte(), 0x04, 0x00)
+        val escDollar = byteArrayOf(
+            0x1B, '('.code.toByte(), '$'.code.toByte(), 0x04, 0x00,
+            (marginH and 0xFF).toByte(),
+            ((marginH ushr 8) and 0xFF).toByte(),
+            ((marginH ushr 16) and 0xFF).toByte(),
+            ((marginH ushr 24) and 0xFF).toByte()
+        )
+        val escIHeader = ByteArray(9)
+        escIHeader[0] = 0x1B
+        escIHeader[1] = 'i'.code.toByte()
+        escIHeader[3] = 0x01 // RLE compression
+        escIHeader[4] = 0x02 // 2 bits/pixel
+        escIHeader[5] = (bytesPerRow and 0xFF).toByte()
+        escIHeader[6] = ((bytesPerRow ushr 8) and 0xFF).toByte()
 
-            // Check if any channel has ink in this band
-            for ((_, plane) in channels) {
-                val startIdx = y * bytesPerRow
-                val endIdx = (y + bandH) * bytesPerRow
-                for (i in startIdx until endIdx) {
-                    if (plane[i].toInt() != 0) {
-                        bandHasInk = true
-                        break
-                    }
-                }
-                if (bandHasInk) break
+        var yStart = 0
+        while (yStart < targetH) {
+            val bandH = min(BAND_HEIGHT, targetH - yStart)
+            val bandByteLen = bandH * bytesPerRow
+            for (ch in 0 until numCh) {
+                bandBufs[ch].fill(0, 0, bandByteLen)
+                bandHasInk[ch] = false
             }
 
-            if (bandHasInk) {
+            for (ry in 0 until bandH) {
+                val y = yStart + ry
+                val inY = y >= offY && y < offY + dstH
+                val srcRowOff = if (inY) {
+                    val sy = if (directCopy) y
+                    else (cropY + (y - offY + 0.5) * cropH / dstH).toInt().coerceIn(0, srcH - 1)
+                    sy * srcW
+                } else -1
+
+                val outRow = ry * bytesPerRow
+                val kCur = errCur[0]
+                val kNext = errNext[0]
+                val kBand = bandBufs[0]
+
+                if (mono) {
+                    var kHas = false
+                    for (x in 0 until targetW) {
+                        val baseK = if (inY && x >= offX && x < offX + dstW) {
+                            val p = srcArgb[srcRowOff + sxTable[x - offX]]
+                            val r = (p ushr 16) and 0xFF
+                            val g = (p ushr 8) and 0xFF
+                            val b = p and 0xFF
+                            1.0f - (0.299f * r + 0.587f * g + 0.114f * b) / 255.0f
+                        } else 0f
+
+                        val oldVal = (baseK + kCur[x]).coerceIn(0f, 1f)
+                        val level = (oldVal * 3.0f).roundToInt().coerceIn(0, 3)
+                        if (level != 0) {
+                            val byteIdx = outRow + (x ushr 2)
+                            val shift = 6 - ((x and 3) shl 1)
+                            kBand[byteIdx] = (kBand[byteIdx].toInt() or (level shl shift)).toByte()
+                            kHas = true
+                        }
+                        val err = oldVal - (level / 3.0f)
+                        if (err != 0f) {
+                            if (x + 1 < targetW) kCur[x + 1] += err * (7f / 16f)
+                            if (x > 0) kNext[x - 1] += err * (3f / 16f)
+                            kNext[x] += err * (5f / 16f)
+                            if (x + 1 < targetW) kNext[x + 1] += err * (1f / 16f)
+                        }
+                    }
+                    if (kHas) bandHasInk[0] = true
+                } else {
+                    val cCur = errCur[1]; val cNext = errNext[1]; val cBand = bandBufs[1]
+                    val mCur = errCur[2]; val mNext = errNext[2]; val mBand = bandBufs[2]
+                    val yCur = errCur[3]; val yNext = errNext[3]; val yBand = bandBufs[3]
+                    var kHas = false; var cHas = false; var mHas = false; var yHas = false
+
+                    for (x in 0 until targetW) {
+                        var baseK = 0f; var baseC = 0f; var baseM = 0f; var baseY = 0f
+                        if (inY && x >= offX && x < offX + dstW) {
+                            val p = srcArgb[srcRowOff + sxTable[x - offX]]
+                            val r = ((p ushr 16) and 0xFF) * (1f / 255f)
+                            val g = ((p ushr 8) and 0xFF) * (1f / 255f)
+                            val b = (p and 0xFF) * (1f / 255f)
+                            val cRaw = 1f - r
+                            val mRaw = 1f - g
+                            val yRaw = 1f - b
+                            val kMin = min(cRaw, min(mRaw, yRaw))
+                            val kGcr = kMin * 0.85f
+                            val denom = 1f - kGcr
+                            if (denom > 0.001f) {
+                                val invD = 1f / denom
+                                baseC = ((cRaw - kGcr) * invD).coerceIn(0f, 1f)
+                                baseM = ((mRaw - kGcr) * invD).coerceIn(0f, 1f)
+                                baseY = ((yRaw - kGcr) * invD).coerceIn(0f, 1f)
+                            }
+                            baseK = kMin.coerceIn(0f, 1f)
+                        }
+
+                        val byteIdx = outRow + (x ushr 2)
+                        val shift = 6 - ((x and 3) shl 1)
+
+                        // Black
+                        val kv = (baseK + kCur[x]).coerceIn(0f, 1f)
+                        val kl = (kv * 3f + 0.5f).toInt().coerceIn(0, 3)
+                        if (kl != 0) {
+                            kBand[byteIdx] = (kBand[byteIdx].toInt() or (kl shl shift)).toByte()
+                            kHas = true
+                        }
+                        val ke = kv - (kl * (1f / 3f))
+                        if (ke != 0f) {
+                            if (x + 1 < targetW) kCur[x + 1] += ke * (7f / 16f)
+                            if (x > 0) kNext[x - 1] += ke * (3f / 16f)
+                            kNext[x] += ke * (5f / 16f)
+                            if (x + 1 < targetW) kNext[x + 1] += ke * (1f / 16f)
+                        }
+
+                        // Cyan
+                        val cv = (baseC + cCur[x]).coerceIn(0f, 1f)
+                        val cl = (cv * 3f + 0.5f).toInt().coerceIn(0, 3)
+                        if (cl != 0) {
+                            cBand[byteIdx] = (cBand[byteIdx].toInt() or (cl shl shift)).toByte()
+                            cHas = true
+                        }
+                        val ce = cv - (cl * (1f / 3f))
+                        if (ce != 0f) {
+                            if (x + 1 < targetW) cCur[x + 1] += ce * (7f / 16f)
+                            if (x > 0) cNext[x - 1] += ce * (3f / 16f)
+                            cNext[x] += ce * (5f / 16f)
+                            if (x + 1 < targetW) cNext[x + 1] += ce * (1f / 16f)
+                        }
+
+                        // Magenta
+                        val mv = (baseM + mCur[x]).coerceIn(0f, 1f)
+                        val ml = (mv * 3f + 0.5f).toInt().coerceIn(0, 3)
+                        if (ml != 0) {
+                            mBand[byteIdx] = (mBand[byteIdx].toInt() or (ml shl shift)).toByte()
+                            mHas = true
+                        }
+                        val me = mv - (ml * (1f / 3f))
+                        if (me != 0f) {
+                            if (x + 1 < targetW) mCur[x + 1] += me * (7f / 16f)
+                            if (x > 0) mNext[x - 1] += me * (3f / 16f)
+                            mNext[x] += me * (5f / 16f)
+                            if (x + 1 < targetW) mNext[x + 1] += me * (1f / 16f)
+                        }
+
+                        // Yellow
+                        val yv = (baseY + yCur[x]).coerceIn(0f, 1f)
+                        val yl = (yv * 3f + 0.5f).toInt().coerceIn(0, 3)
+                        if (yl != 0) {
+                            yBand[byteIdx] = (yBand[byteIdx].toInt() or (yl shl shift)).toByte()
+                            yHas = true
+                        }
+                        val ye = yv - (yl * (1f / 3f))
+                        if (ye != 0f) {
+                            if (x + 1 < targetW) yCur[x + 1] += ye * (7f / 16f)
+                            if (x > 0) yNext[x - 1] += ye * (3f / 16f)
+                            yNext[x] += ye * (5f / 16f)
+                            if (x + 1 < targetW) yNext[x + 1] += ye * (1f / 16f)
+                        }
+                    }
+                    if (kHas) bandHasInk[0] = true
+                    if (cHas) bandHasInk[1] = true
+                    if (mHas) bandHasInk[2] = true
+                    if (yHas) bandHasInk[3] = true
+                }
+
+                // Rotate error buffers for next scanline
+                for (ch in 0 until numCh) {
+                    val tmp = errCur[ch]
+                    errCur[ch] = errNext[ch]
+                    errNext[ch] = tmp
+                    errNext[ch].fill(0f)
+                }
+            }
+
+            // Emit active channels in this band directly to stream
+            var anyInk = false
+            for (ch in 0 until numCh) {
+                if (bandHasInk[ch]) {
+                    anyInk = true
+                    break
+                }
+            }
+            if (anyInk) {
                 if (pendingAdvanceY > 0) {
-                    // ESC ( v: Relative vertical advance
-                    out.write(byteArrayOf(0x1B, '('.code.toByte(), 'v'.code.toByte(), 0x04, 0x00))
+                    out.write(escV)
                     writeLe32(out, pendingAdvanceY)
                     pendingAdvanceY = 0
                 }
-                for ((channelCode, plane) in channels) {
-                    val startIdx = y * bytesPerRow
-                    val endIdx = (y + bandH) * bytesPerRow
-                    var channelNonZero = false
-                    for (i in startIdx until endIdx) {
-                        if (plane[i].toInt() != 0) {
-                            channelNonZero = true
-                            break
-                        }
-                    }
-                    if (!channelNonZero) continue
-
-                    // ESC ( $: Absolute horizontal position (in H units)
-                    out.write(byteArrayOf(0x1B, '('.code.toByte(), '$'.code.toByte(), 0x04, 0x00))
-                    writeLe32(out, marginH)
-
-                    // ESC i r c b nL nH mL mH (r=channel, c=1 RLE, b=2 bits/pixel)
-                    out.write(
-                        byteArrayOf(
-                            0x1B, 'i'.code.toByte(),
-                            channelCode.toByte(),
-                            0x01, // RLE compression
-                            0x02, // 2 bits/pixel
-                            (bytesPerRow and 0xFF).toByte(),
-                            ((bytesPerRow ushr 8) and 0xFF).toByte(),
-                            (bandH and 0xFF).toByte(),
-                            ((bandH ushr 8) and 0xFF).toByte()
-                        )
-                    )
-                    val slice = plane.copyOfRange(startIdx, endIdx)
-                    out.write(rleEncode(slice))
+                escIHeader[7] = (bandH and 0xFF).toByte()
+                escIHeader[8] = ((bandH ushr 8) and 0xFF).toByte()
+                for (ch in 0 until numCh) {
+                    if (!bandHasInk[ch]) continue
+                    out.write(escDollar)
+                    escIHeader[2] = channelCodes[ch].toByte()
+                    out.write(escIHeader)
+                    rleEncodeTo(bandBufs[ch], bandByteLen, out)
                 }
             }
 
             pendingAdvanceY += bandH
-            y += bandH
+            yStart += bandH
+
+            if (onProgress != null) {
+                val pct = ((yStart * 100L) / targetH).toInt().coerceIn(0, 100)
+                if (pct - lastReportedPct >= 5 || pct == 100) {
+                    lastReportedPct = pct
+                    onProgress(pct)
+                }
+            }
         }
 
         // 5. Eject Page & Clean Job Termination
@@ -468,7 +683,7 @@ object Escp2RasterEncoder {
         out.write(Escp2Commands.LOAD_DEFAULTS)
         out.write(Escp2Commands.JOB_END)
         out.write(Escp2Commands.EXIT_REMOTE_MODE)
-        return out.toByteArray()
+        out.flush()
     }
 
     /**
@@ -476,14 +691,18 @@ object Escp2RasterEncoder {
      *  - Run of 2..129 identical bytes -> `[257 - runLen, byte]`
      *  - Literal run of 1..128 bytes   -> `[litLen - 1, b0, b1, ...]`
      */
-    fun rleEncode(data: ByteArray): ByteArray {
-        val out = ByteArrayOutputStream(data.size)
+    fun rleEncode(data: ByteArray, length: Int = data.size): ByteArray {
+        val out = ByteArrayOutputStream(length)
+        rleEncodeTo(data, length, out)
+        return out.toByteArray()
+    }
+
+    fun rleEncodeTo(data: ByteArray, length: Int, out: OutputStream) {
         var i = 0
-        val n = data.size
-        while (i < n) {
+        while (i < length) {
             val cur = data[i]
             var run = 1
-            while (i + run < n && data[i + run] == cur && run < 129) {
+            while (i + run < length && data[i + run] == cur && run < 129) {
                 run++
             }
             if (run >= 2) {
@@ -492,8 +711,8 @@ object Escp2RasterEncoder {
                 i += run
             } else {
                 val start = i
-                while (i < n && i - start < 128) {
-                    if (i + 1 < n && data[i] == data[i + 1]) break
+                while (i < length && i - start < 128) {
+                    if (i + 1 < length && data[i] == data[i + 1]) break
                     i++
                 }
                 val litLen = i - start
@@ -503,102 +722,9 @@ object Escp2RasterEncoder {
                 }
             }
         }
-        return out.toByteArray()
     }
 
-    private fun ditherMonochrome2Bit(img: RgbImage): ByteArray {
-        val w = img.width
-        val h = img.height
-        val buf = FloatArray(w * h)
-        for (i in 0 until w * h) {
-            val p = img.argb[i]
-            val r = (p ushr 16) and 0xFF
-            val g = (p ushr 8) and 0xFF
-            val b = p and 0xFF
-            // ITU-R BT.601 luma inverted to ink density (0.0 = white, 1.0 = black)
-            buf[i] = 1.0f - (0.299f * r + 0.587f * g + 0.114f * b) / 255.0f
-        }
-        return floydSteinberg2Bit(buf, w, h)
-    }
-
-    private data class CmykPlanes(val c: ByteArray, val m: ByteArray, val y: ByteArray, val k: ByteArray)
-
-    private fun ditherCmyk2Bit(img: RgbImage): CmykPlanes {
-        val w = img.width
-        val h = img.height
-        val n = w * h
-        val cBuf = FloatArray(n)
-        val mBuf = FloatArray(n)
-        val yBuf = FloatArray(n)
-        val kBuf = FloatArray(n)
-
-        for (i in 0 until n) {
-            val p = img.argb[i]
-            val r = ((p ushr 16) and 0xFF) / 255.0f
-            val g = ((p ushr 8) and 0xFF) / 255.0f
-            val b = (p and 0xFF) / 255.0f
-            val cRaw = 1.0f - r
-            val mRaw = 1.0f - g
-            val yRaw = 1.0f - b
-            val kMin = min(cRaw, min(mRaw, yRaw))
-            // Smooth GCR: shift neutral gray component to Black ink (85% GCR)
-            val k = kMin * 0.85f
-            val denom = 1.0f - k
-            if (denom > 0.001f) {
-                cBuf[i] = ((cRaw - k) / denom).coerceIn(0f, 1f)
-                mBuf[i] = ((mRaw - k) / denom).coerceIn(0f, 1f)
-                yBuf[i] = ((yRaw - k) / denom).coerceIn(0f, 1f)
-            }
-            kBuf[i] = kMin.coerceIn(0f, 1f)
-        }
-
-        return CmykPlanes(
-            c = floydSteinberg2Bit(cBuf, w, h),
-            m = floydSteinberg2Bit(mBuf, w, h),
-            y = floydSteinberg2Bit(yBuf, w, h),
-            k = floydSteinberg2Bit(kBuf, w, h)
-        )
-    }
-
-    /**
-     * 4-level (2-bit: 0, 1, 2, 3) Floyd–Steinberg error-diffusion dithering packed
-     * MSB-first at 4 pixels per byte.
-     */
-    private fun floydSteinberg2Bit(channel: FloatArray, width: Int, height: Int): ByteArray {
-        val bytesPerRow = (width + 3) / 4
-        val packed = ByteArray(bytesPerRow * height)
-
-        for (y in 0 until height) {
-            val rowOff = y * width
-            val outRow = y * bytesPerRow
-            for (x in 0 until width) {
-                val idx = rowOff + x
-                val oldVal = channel[idx].coerceIn(0f, 1f)
-                val level = (oldVal * 3.0f).roundToInt().coerceIn(0, 3)
-                val newVal = level / 3.0f
-                val err = oldVal - newVal
-
-                if (level != 0) {
-                    val byteIdx = outRow + (x ushr 2)
-                    val shift = 6 - ((x and 3) shl 1)
-                    packed[byteIdx] = (packed[byteIdx].toInt() or (level shl shift)).toByte()
-                }
-
-                if (err != 0f) {
-                    if (x + 1 < width) channel[idx + 1] += err * (7f / 16f)
-                    if (y + 1 < height) {
-                        val nextRow = idx + width
-                        if (x > 0) channel[nextRow - 1] += err * (3f / 16f)
-                        channel[nextRow] += err * (5f / 16f)
-                        if (x + 1 < width) channel[nextRow + 1] += err * (1f / 16f)
-                    }
-                }
-            }
-        }
-        return packed
-    }
-
-    private fun writeLe32(out: ByteArrayOutputStream, value: Int) {
+    private fun writeLe32(out: OutputStream, value: Int) {
         out.write(value and 0xFF)
         out.write((value ushr 8) and 0xFF)
         out.write((value ushr 16) and 0xFF)
